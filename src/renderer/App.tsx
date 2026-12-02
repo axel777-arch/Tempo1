@@ -5,16 +5,17 @@ import {
   Activity, ArrowDown, ArrowRight, ArrowUp, Bell, CalendarDays, Check, CheckCheck,
   ChevronDown, ChevronLeft, ChevronRight, Circle, Clock3, Command, ListTodo,
   MoreHorizontal, Palette, Pause, Pencil, Pin, Play, Plus, Search, Settings2,
-  Shield, Square, Target, Trash2, TrendingUp, UserRound, X,
+  Shield, ShieldCheck, Square, Target, Trash2, TrendingUp, UserRound, X,
 } from "lucide-react";
 import type {
   AppSettings, FocusSession, MiniTimerAction, MiniTimerState, Priority, Recurrence,
   ReminderPayload, SubtaskInput, Task, TaskActivity, TaskInput, TaskStats, TaskStatus,
 } from "../shared/types";
+import { AdminPage, loadAdminAnnouncement, syncCurrentUserToDirectory } from "./AdminPage";
 import { authRedirectUri, isSupabaseConfigured, supabase } from "./auth";
 import { GlassDateTimePicker, GlassSelect } from "./GlassPickers";
 
-type Page = "dashboard" | "calendar" | "tasks" | "focus" | "analysis" | "profile" | "settings";
+type Page = "dashboard" | "calendar" | "tasks" | "focus" | "analysis" | "profile" | "admin" | "settings";
 type CalendarView = "month" | "week" | "day";
 type AnalysisPeriod = 7 | 30 | 90;
 
@@ -98,7 +99,19 @@ export default function App() {
   const [islandOpen, setIslandOpen] = useState(false);
   const [circleMenuOpen, setCircleMenuOpen] = useState(false);
   const [scrolledPast, setScrolledPast] = useState(false);
+  const [announcement, setAnnouncement] = useState(() => loadAdminAnnouncement());
+  const [confirmPrompt, setConfirmPrompt] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
   const islandRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    syncCurrentUserToDirectory(settings.profileName, accountUser);
+  }, [settings.profileName, accountUser]);
 
   useEffect(() => {
     const onScroll = () => {
@@ -267,6 +280,7 @@ export default function App() {
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        setConfirmPrompt(null);
         setModalTask(undefined);
         setDraftScheduledAt(null);
         setReminder(null);
@@ -284,7 +298,7 @@ export default function App() {
         setPage("tasks");
         window.setTimeout(() => document.getElementById("task-search")?.focus(), 0);
       }
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && ["1", "2", "3", "4", "5", "6", "7"].includes(event.key)) {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && ["1", "2", "3", "4", "5", "6", "7", "8"].includes(event.key)) {
         event.preventDefault();
         const shortcutPages: Record<string, Page> = {
           "1": "dashboard",
@@ -293,7 +307,8 @@ export default function App() {
           "4": "focus",
           "5": "analysis",
           "6": "profile",
-          "7": "settings",
+          "7": "admin",
+          "8": "settings",
         };
         setPage(shortcutPages[event.key]);
       }
@@ -342,9 +357,16 @@ export default function App() {
     finally { setBusy(false); }
   };
   const deleteTask = async (task: Task) => {
-    if (!window.confirm(`Delete “${task.title}”? This cannot be undone.`)) return;
-    try { await window.tempo.deleteTask(task.id); setNotice("Task deleted."); await refresh(); }
-    catch (error) { setNotice(error instanceof Error ? error.message : "Could not delete task."); }
+    setConfirmPrompt({
+      title: "Delete task?",
+      message: `Delete “${task.title}”? This cannot be undone.`,
+      confirmLabel: "Delete task",
+      danger: true,
+      onConfirm: async () => {
+        try { await window.tempo.deleteTask(task.id); setNotice("Task deleted."); await refresh(); }
+        catch (error) { setNotice(error instanceof Error ? error.message : "Could not delete task."); }
+      },
+    });
   };
   const quickAdd = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -357,9 +379,36 @@ export default function App() {
     catch (error) { setNotice(error instanceof Error ? error.message : "Could not save preferences."); }
   };
   const dataAction = async (action: "export" | "import" | "backup" | "restore" | "clear") => {
+    if (action === "clear") {
+      setConfirmPrompt({
+        title: "Clear all task data?",
+        message: "Delete all tasks and notification history from this device? This cannot be undone.",
+        confirmLabel: "Clear all data",
+        danger: true,
+        onConfirm: async () => {
+          try {
+            await window.tempo.clearData();
+            setNotice("Local task data cleared.");
+            await refresh();
+          } catch (error) { setNotice(error instanceof Error ? error.message : "The data operation failed."); }
+        },
+      });
+      return;
+    }
+    if (action === "restore") {
+      setConfirmPrompt({
+        title: "Restore backup?",
+        message: "Replace your current TEMPO data with the selected backup?",
+        confirmLabel: "Choose backup",
+        onConfirm: async () => {
+          try {
+            if (await window.tempo.restoreBackup()) { setNotice("Backup restored."); await refresh(); }
+          } catch (error) { setNotice(error instanceof Error ? error.message : "The data operation failed."); }
+        },
+      });
+      return;
+    }
     try {
-      if (action === "clear" && !window.confirm("Delete all tasks and notification history from this device? This cannot be undone.")) return;
-      if (action === "restore" && !window.confirm("Replace your current TEMPO data with the selected backup?")) return;
       if (action === "export") {
         const saved = await window.tempo.exportTasks();
         if (saved) setNotice("Tasks exported.");
@@ -368,12 +417,6 @@ export default function App() {
         if (count) { setNotice(`Imported ${count} task${count === 1 ? "" : "s"}.`); await refresh(); }
       } else if (action === "backup") {
         if (await window.tempo.createBackup()) setNotice("Local backup created.");
-      } else if (action === "restore") {
-        if (await window.tempo.restoreBackup()) { setNotice("Backup restored."); await refresh(); }
-      } else {
-        await window.tempo.clearData();
-        setNotice("Local task data cleared.");
-        await refresh();
       }
     } catch (error) { setNotice(error instanceof Error ? error.message : "The data operation failed."); }
   };
@@ -569,8 +612,9 @@ export default function App() {
     { id: "focus", label: "Focus", icon: Clock3, shortcut: "4" },
     { id: "analysis", label: "Statistics", icon: TrendingUp, shortcut: "5" },
     { id: "profile", label: "Profile", icon: UserRound, shortcut: "6" },
+    { id: "admin", label: "Admin", icon: ShieldCheck, shortcut: "7" },
   ];
-  const pageTitle = { dashboard: "Dashboard", calendar: "Calendar", tasks: "My Tasks", focus: "Focus", analysis: "Statistics", profile: "Profile", settings: "Settings" }[page];
+  const pageTitle = { dashboard: "Dashboard", calendar: "Calendar", tasks: "My Tasks", focus: "Focus", analysis: "Statistics", profile: "Profile", admin: "Admin", settings: "Settings" }[page];
   const dueDone = dueToday.filter(t => t.status === "completed").length;
   const duePct = dueToday.length ? Math.round((dueDone / dueToday.length) * 100) : 0;
   const activeTimerExists = Boolean(timedTask || focusRunning);
@@ -661,10 +705,10 @@ export default function App() {
                 <div className="progress-track"><span style={{ width: `${duePct}%` }} /></div>
                 <small>{dueToday.length ? `${dueToday.length - dueDone} remaining today` : "A clear day ahead"}</small>
               </div>
-              <button className={`nav-item${page === "settings" ? " active" : ""}`} onClick={event => navigatePage("settings", event)} title="Settings (Ctrl+7)">
+              <button className={`nav-item${page === "settings" ? " active" : ""}`} onClick={event => navigatePage("settings", event)} title="Settings (Ctrl+8)">
                 <Settings2 size={17} strokeWidth={1.85} />
                 <span>Settings</span>
-                <kbd>Ctrl+7</kbd>
+                <kbd>Ctrl+8</kbd>
               </button>
               <div className="offline-indicator">
                 <span className="status-dot" />Local first <span className="offline-label">· Offline ready</span>
@@ -839,6 +883,12 @@ export default function App() {
         </header>
 
         <div className="page-scroll">
+          {announcement && (
+            <div className="admin-banner" role="status">
+              <ShieldCheck size={15} />
+              <span>{announcement}</span>
+            </div>
+          )}
           {page === "dashboard" && (
             <Dashboard
               profileName={settings.profileName}
@@ -931,6 +981,16 @@ export default function App() {
               onSignOut={signOut}
             />
           )}
+          {page === "admin" && (
+            <AdminPage
+              settings={settings}
+              stats={stats}
+              accountUser={accountUser}
+              announcement={announcement}
+              onAnnouncementChange={setAnnouncement}
+              onNotify={setNotice}
+            />
+          )}
           {page === "settings" && <SettingsPage settings={settings} onChange={updateSettings} onDataAction={dataAction} />}
         </div>
       </main>
@@ -955,9 +1015,25 @@ export default function App() {
           defaultPriority={settings.defaultPriority}
           defaultDuration={settings.defaultDurationMins}
           defaultScheduledAt={draftScheduledAt}
+          interfaceScale={settings.interfaceScale}
           onClose={() => { setModalTask(undefined); setDraftScheduledAt(null); }}
           onSave={input => saveTask(input, modalTask ?? undefined)}
           busy={busy}
+        />
+      )}
+      {confirmPrompt && (
+        <ConfirmModal
+          title={confirmPrompt.title}
+          message={confirmPrompt.message}
+          confirmLabel={confirmPrompt.confirmLabel}
+          danger={confirmPrompt.danger}
+          interfaceScale={settings.interfaceScale}
+          onCancel={() => setConfirmPrompt(null)}
+          onConfirm={() => {
+            const action = confirmPrompt.onConfirm;
+            setConfirmPrompt(null);
+            void action();
+          }}
         />
       )}
       {expiredTaskPrompt && expiredTaskPrompt.status !== "completed" && (
@@ -2503,8 +2579,55 @@ function Toggle({ checked, onChange }: { checked: boolean; onChange: (value: boo
   return <button role="switch" aria-checked={checked} className={`toggle ${checked ? "on" : ""}`} onClick={() => onChange(!checked)}><span /></button>;
 }
 
-function TaskModal({ task, allTasks, defaultPriority, defaultDuration, defaultScheduledAt, onClose, onSave, busy }: {
-  task?: Task; allTasks: Task[]; defaultPriority: Priority; defaultDuration: number; defaultScheduledAt: string | null; onClose: () => void;
+function ConfirmModal({
+  title,
+  message,
+  confirmLabel,
+  danger = false,
+  interfaceScale,
+  onCancel,
+  onConfirm,
+}: {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  danger?: boolean;
+  interfaceScale: number;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return createPortal(
+    <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onCancel(); }}>
+      <div className="task-modal confirm-modal" style={{ zoom: interfaceScale }} role="alertdialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+        <div className="modal-head">
+          <div>
+            <div className="eyebrow">CONFIRM ACTION</div>
+            <h2 id="confirm-modal-title">{title}</h2>
+          </div>
+          <button type="button" className="icon-button" onClick={onCancel} aria-label="Close dialog"><X size={18} /></button>
+        </div>
+        <p className="confirm-modal-message">{message}</p>
+        <div className="modal-footer">
+          <span />
+          <div>
+            <button type="button" className="secondary-button" onClick={onCancel}>Cancel</button>
+            <button
+              type="button"
+              className={danger ? "primary-button danger-confirm" : "primary-button"}
+              onClick={onConfirm}
+            >
+              {confirmLabel}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function TaskModal({ task, allTasks, defaultPriority, defaultDuration, defaultScheduledAt, interfaceScale, onClose, onSave, busy }: {
+  task?: Task; allTasks: Task[]; defaultPriority: Priority; defaultDuration: number; defaultScheduledAt: string | null; interfaceScale: number; onClose: () => void;
   onSave: (input: TaskInput) => void; busy: boolean;
 }) {
   const [title, setTitle] = useState(task?.title ?? "");
@@ -2521,6 +2644,12 @@ function TaskModal({ task, allTasks, defaultPriority, defaultDuration, defaultSc
   const [recurrenceDays, setRecurrenceDays] = useState(task?.recurrenceIntervalDays ?? 7);
   const [subtasks, setSubtasks] = useState<SubtaskInput[]>(task?.subtasks.map(item => ({ id: item.id, title: item.title, completed: item.completed })) ?? []);
   const [dependencies, setDependencies] = useState(task?.dependencies ?? []);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => titleInputRef.current?.focus());
+    return () => window.cancelAnimationFrame(id);
+  }, []);
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -2534,9 +2663,9 @@ function TaskModal({ task, allTasks, defaultPriority, defaultDuration, defaultSc
     });
   };
 
-  return (
+  return createPortal(
     <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-      <form className="task-modal" onSubmit={submit}>
+      <form className="task-modal" style={{ zoom: interfaceScale }} onSubmit={submit}>
         <div className="modal-head">
           <div>
             <div className="eyebrow">{task ? "REFINE COMMITMENT" : "NEW COMMITMENT"}</div>
@@ -2545,15 +2674,30 @@ function TaskModal({ task, allTasks, defaultPriority, defaultDuration, defaultSc
           <button type="button" className="icon-button" onClick={onClose} aria-label="Close dialog"><X size={18} /></button>
         </div>
 
-        <label className="form-field full">
-          <span>Task title <b>*</b></span>
-          <input autoFocus maxLength={200} required value={title} onChange={event => setTitle(event.target.value)} placeholder="What needs your attention?" />
-        </label>
+        <div className="form-field full">
+          <label htmlFor="task-modal-title"><span>Task title <b>*</b></span></label>
+          <input
+            ref={titleInputRef}
+            id="task-modal-title"
+            maxLength={200}
+            required
+            value={title}
+            onChange={event => setTitle(event.target.value)}
+            placeholder="What needs your attention?"
+          />
+        </div>
 
-        <label className="form-field full">
-          <span>Notes <small>OPTIONAL</small></span>
-          <textarea rows={3} maxLength={5000} value={description} onChange={event => setDescription(event.target.value)} placeholder="Add context, links, or next steps…" />
-        </label>
+        <div className="form-field full">
+          <label htmlFor="task-modal-notes"><span>Notes <small>OPTIONAL</small></span></label>
+          <textarea
+            id="task-modal-notes"
+            rows={3}
+            maxLength={5000}
+            value={description}
+            onChange={event => setDescription(event.target.value)}
+            placeholder="Add context, links, or next steps…"
+          />
+        </div>
 
         <div className="modal-section-label">Timing &amp; Priority</div>
         <div className="form-field full">
@@ -2691,7 +2835,8 @@ function TaskModal({ task, allTasks, defaultPriority, defaultDuration, defaultSc
           </div>
         </div>
       </form>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

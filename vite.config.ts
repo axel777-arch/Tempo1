@@ -3,7 +3,7 @@ import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [react()],
-  base: "./",
+  base: process.env.VERCEL ? "/" : "./",
   build: {
     outDir: "dist",
     emptyOutDir: true,
