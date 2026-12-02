@@ -7,6 +7,20 @@ import {
 import type { AppSettings, TaskStats } from "../shared/types";
 import { isSupabaseConfigured, supabase } from "./auth";
 import { GlassSelect } from "./GlassPickers";
+import {
+  clearAdminFailedAttempts,
+  formatLockoutRemaining,
+  getAdminFailedAttempts,
+  getAdminLockoutUntil,
+  hasConfiguredAdminPasscode,
+  isAllowlistedAdminEmail,
+  isValidSixDigitCode,
+  MAX_ADMIN_PASSCODE_ATTEMPTS,
+  normalizeEmail,
+  recordFailedAdminAttempt,
+  saveCustomAdminPasscode,
+  verifyAdminPasscode,
+} from "./security";
 import { isDesktopRuntime } from "./webBridge";
 
 export interface AdminUserRecord {
@@ -22,7 +36,6 @@ export interface AdminUserRecord {
 
 const DIRECTORY_KEY = "tempo.admin.directory.v1";
 const ANNOUNCEMENT_KEY = "tempo.admin.announcement.v1";
-const ADMIN_PIN_KEY = "tempo.admin.pin.v1";
 
 function loadDirectory(): AdminUserRecord[] {
   try {
@@ -62,10 +75,10 @@ export function syncCurrentUserToDirectory(
   const localExisting = map.get("local-owner");
   map.set("local-owner", {
     id: "local-owner",
-    name: profileName.trim() || localExisting?.name || "Workspace Owner",
+    name: profileName.trim() || localExisting?.name || "Local Workspace",
     email: localExisting?.email || "local@device",
     provider: "local",
-    role: "admin",
+    role: "member",
     status: localExisting?.status ?? "active",
     createdAt: localExisting?.createdAt ?? now,
     lastSeenAt: now,
@@ -73,23 +86,32 @@ export function syncCurrentUserToDirectory(
 
   if (accountUser) {
     const existing = map.get(accountUser.id);
+    const email = accountUser.email || existing?.email || "unknown";
+    const metaUsername =
+      typeof accountUser.user_metadata?.tempo_username === "string"
+        ? accountUser.user_metadata.tempo_username.trim()
+        : "";
     map.set(accountUser.id, {
       id: accountUser.id,
       name:
+        metaUsername ||
         (accountUser.user_metadata?.full_name as string | undefined)?.trim() ||
         accountUser.email?.split("@")[0] ||
         existing?.name ||
         "Google User",
-      email: accountUser.email || existing?.email || "unknown",
+      email,
       provider: "google",
-      role: existing?.role ?? "member",
+      role: isAllowlistedAdminEmail(email) ? "admin" : "member",
       status: existing?.status ?? "active",
       createdAt: accountUser.created_at || existing?.createdAt || now,
       lastSeenAt: now,
     });
   }
 
-  const next = Array.from(map.values());
+  const next = Array.from(map.values()).map(item => ({
+    ...item,
+    role: (isAllowlistedAdminEmail(item.email) ? "admin" : "member") as "admin" | "member",
+  }));
   saveDirectory(next);
   return next;
 }
@@ -99,6 +121,9 @@ export function AdminPage({
   stats,
   accountUser,
   announcement,
+  unlocked,
+  onUnlockedChange,
+  onLockout,
   onAnnouncementChange,
   onNotify,
 }: {
@@ -106,9 +131,14 @@ export function AdminPage({
   stats: TaskStats;
   accountUser: User | null;
   announcement: string;
+  unlocked: boolean;
+  onUnlockedChange: (next: boolean) => void;
+  onLockout: (untilMs: number) => void;
   onAnnouncementChange: (next: string) => void;
   onNotify: (message: string) => void;
 }) {
+  const adminEmail = normalizeEmail(accountUser?.email);
+  const isAuthorizedAdmin = isAllowlistedAdminEmail(adminEmail);
   const [users, setUsers] = useState<AdminUserRecord[]>(() =>
     syncCurrentUserToDirectory(settings.profileName, accountUser),
   );
@@ -120,10 +150,13 @@ export function AdminPage({
   const [newEmail, setNewEmail] = useState("");
   const [newRole, setNewRole] = useState<"member" | "admin">("member");
   const [announcementDraft, setAnnouncementDraft] = useState(announcement);
-  const [storedPin, setStoredPin] = useState(() => window.localStorage.getItem(ADMIN_PIN_KEY) ?? "");
+  const [passcodeConfigured, setPasscodeConfigured] = useState(() => hasConfiguredAdminPasscode());
   const [pinDraft, setPinDraft] = useState("");
-  const [unlocked, setUnlocked] = useState(() => !(window.localStorage.getItem(ADMIN_PIN_KEY) ?? ""));
   const [pinInput, setPinInput] = useState("");
+  const [setupPinConfirm, setSetupPinConfirm] = useState("");
+  const [pinError, setPinError] = useState("");
+  const [pinBusy, setPinBusy] = useState(false);
+  const [failedAttempts, setFailedAttempts] = useState(() => getAdminFailedAttempts(adminEmail));
 
   useEffect(() => {
     setAnnouncementDraft(announcement);
@@ -220,6 +253,10 @@ export function AdminPage({
     const name = newName.trim();
     const email = newEmail.trim();
     if (!name || !email) return;
+    if (newRole === "admin" && !isAllowlistedAdminEmail(email)) {
+      onNotify("Admin role is restricted exclusively to allowlisted admin emails.");
+      return;
+    }
     const now = new Date().toISOString();
     const id = `user-${Date.now()}`;
     updateUserList(prev => [
@@ -228,7 +265,7 @@ export function AdminPage({
         name,
         email,
         provider: "local",
-        role: newRole,
+        role: isAllowlistedAdminEmail(email) ? "admin" : "member",
         status: "active",
         createdAt: now,
         lastSeenAt: now,
@@ -244,9 +281,11 @@ export function AdminPage({
 
   const toggleRole = (user: AdminUserRecord) => {
     if (user.id === "local-owner") return;
-    const nextRole = user.role === "admin" ? "member" : "admin";
-    updateUserList(prev => prev.map(item => (item.id === user.id ? { ...item, role: nextRole } : item)));
-    onNotify(`${user.name} is now ${nextRole}.`);
+    if (!isAllowlistedAdminEmail(user.email)) {
+      onNotify("Only ezraambaw@gmail.com and axelapr7@gmail.com can hold Admin access.");
+      return;
+    }
+    onNotify(`${user.email} is permanently allowlisted as Admin.`);
   };
 
   const toggleStatus = (user: AdminUserRecord) => {
@@ -289,55 +328,191 @@ export function AdminPage({
     onNotify(value ? "Workspace announcement published." : "Workspace announcement cleared.");
   };
 
-  const savePin = (event: React.FormEvent) => {
+  const savePin = async (event: React.FormEvent) => {
     event.preventDefault();
-    const clean = pinDraft.trim();
-    if (clean && clean.length < 4) {
-      onNotify("Passcode must be at least 4 characters.");
+    const clean = pinDraft.replace(/\D/g, "");
+    if (!isValidSixDigitCode(clean)) {
+      onNotify("Admin passcode must be exactly 6 digits.");
       return;
     }
-    if (clean) {
-      window.localStorage.setItem(ADMIN_PIN_KEY, clean);
-      setStoredPin(clean);
+    try {
+      await saveCustomAdminPasscode(clean);
+      setPasscodeConfigured(true);
       setPinDraft("");
-      onNotify("Admin passcode saved.");
-    } else {
-      window.localStorage.removeItem(ADMIN_PIN_KEY);
-      setStoredPin("");
-      setPinDraft("");
-      onNotify("Admin passcode removed.");
+      onNotify("6-digit admin passcode updated.");
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : "Could not save admin passcode.");
     }
   };
 
-  if (!unlocked) {
+  if (!isAuthorizedAdmin) {
     return (
       <section className="content-page admin-page">
         <div className="admin-lock-card">
           <div className="settings-icon"><Lock size={20} /></div>
-          <div className="eyebrow">ADMIN ACCESS PROTECTED</div>
-          <h2>Unlock Admin Console</h2>
-          <p>Enter your workspace admin passcode to inspect user counts and manage access.</p>
+          <div className="eyebrow">RESTRICTED ACCESS</div>
+          <h2>Admin access unavailable</h2>
+          <p>Only authorized admin accounts can access the workspace Admin Console.</p>
+        </div>
+      </section>
+    );
+  }
+
+  const activeLockoutUntil = getAdminLockoutUntil(adminEmail);
+  if (activeLockoutUntil > 0) {
+    return (
+      <section className="content-page admin-page">
+        <div className="admin-lock-card">
+          <div className="settings-icon"><Lock size={20} /></div>
+          <div className="eyebrow">24-HOUR ADMIN RESTRICTION</div>
+          <h2>Admin login restricted</h2>
+          <p>
+            Admin console access for {adminEmail} is locked for {formatLockoutRemaining(activeLockoutUntil)} after 3
+            incorrect passcode attempts. Continue using TEMPO as a normal user.
+          </p>
+        </div>
+      </section>
+    );
+  }
+
+  if (!unlocked) {
+    const attemptsRemaining = Math.max(0, MAX_ADMIN_PASSCODE_ATTEMPTS - failedAttempts);
+
+    if (!passcodeConfigured) {
+      return (
+        <section className="content-page admin-page">
+          <div className="admin-lock-card">
+            <div className="settings-icon"><Lock size={20} /></div>
+            <div className="eyebrow">ADMIN SECURITY SETUP · {adminEmail.toUpperCase()}</div>
+            <h2>Create 6-digit Admin Passcode</h2>
+            <p>
+              Set your 6-digit numeric passcode to protect Admin Console access. Future logins enforce a 3-attempt
+              limit before a 24-hour admin restriction.
+            </p>
+            <form
+              className="admin-lock-stack"
+              onSubmit={event => {
+                event.preventDefault();
+                void (async () => {
+                  const clean = pinInput.replace(/\D/g, "").slice(0, 6);
+                  const cleanConfirm = setupPinConfirm.replace(/\D/g, "").slice(0, 6);
+                  if (!isValidSixDigitCode(clean)) {
+                    setPinError("Passcode must be exactly 6 digits.");
+                    return;
+                  }
+                  if (clean !== cleanConfirm) {
+                    setPinError("The two 6-digit passcodes do not match.");
+                    return;
+                  }
+                  setPinBusy(true);
+                  try {
+                    await saveCustomAdminPasscode(clean);
+                    clearAdminFailedAttempts(adminEmail);
+                    setPasscodeConfigured(true);
+                    setPinError("");
+                    setPinInput("");
+                    setSetupPinConfirm("");
+                    onUnlockedChange(true);
+                    onNotify("6-digit admin passcode created.");
+                  } catch (error) {
+                    setPinError(error instanceof Error ? error.message : "Could not save passcode.");
+                  } finally {
+                    setPinBusy(false);
+                  }
+                })();
+              }}
+            >
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={pinInput}
+                onChange={event => setPinInput(event.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="Enter 6-digit passcode"
+                aria-label="New 6-digit admin passcode"
+                autoFocus
+              />
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={setupPinConfirm}
+                onChange={event => setSetupPinConfirm(event.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="Confirm 6-digit passcode"
+                aria-label="Confirm 6-digit admin passcode"
+              />
+              {pinError && <small className="admin-lock-error">{pinError}</small>}
+              <button className="primary-button" type="submit" disabled={pinBusy}>
+                <Unlock size={15} />{pinBusy ? "Saving..." : "Save & Unlock"}
+              </button>
+            </form>
+          </div>
+        </section>
+      );
+    }
+
+    return (
+      <section className="content-page admin-page">
+        <div className="admin-lock-card">
+          <div className="settings-icon"><Lock size={20} /></div>
+          <div className="eyebrow">ADMIN ACCESS PROTECTED · {attemptsRemaining} ATTEMPTS LEFT</div>
+          <h2>Enter 6-digit Admin Passcode</h2>
+          <p>
+            Verified admin session for <strong>{adminEmail}</strong>. Enter your 6-digit numeric passcode ({attemptsRemaining} of{" "}
+            {MAX_ADMIN_PASSCODE_ATTEMPTS} attempts remaining before a 24-hour restriction).
+          </p>
           <form
-            className="admin-lock-form"
+            className="admin-lock-stack"
             onSubmit={event => {
               event.preventDefault();
-              if (pinInput === storedPin) {
-                setUnlocked(true);
-                setPinInput("");
-              } else {
-                onNotify("Incorrect admin passcode.");
-              }
+              void (async () => {
+                const clean = pinInput.replace(/\D/g, "").slice(0, 6);
+                if (!isValidSixDigitCode(clean)) {
+                  setPinError("Enter all 6 numeric digits.");
+                  return;
+                }
+                setPinBusy(true);
+                try {
+                  const ok = await verifyAdminPasscode(clean);
+                  if (ok) {
+                    clearAdminFailedAttempts(adminEmail);
+                    setFailedAttempts(0);
+                    setPinError("");
+                    setPinInput("");
+                    onUnlockedChange(true);
+                  } else {
+                    const result = recordFailedAdminAttempt(adminEmail);
+                    setFailedAttempts(result.attemptsUsed);
+                    setPinInput("");
+                    if (result.lockedUntil > 0) {
+                      setPinError("");
+                      onLockout(result.lockedUntil);
+                    } else {
+                      const msg = `Incorrect 6-digit passcode. ${result.attemptsRemaining} attempt${result.attemptsRemaining === 1 ? "" : "s"} remaining.`;
+                      setPinError(msg);
+                      onNotify(msg);
+                    }
+                  }
+                } finally {
+                  setPinBusy(false);
+                }
+              })();
             }}
           >
             <input
               type="password"
+              inputMode="numeric"
+              maxLength={6}
               value={pinInput}
-              onChange={event => setPinInput(event.target.value)}
-              placeholder="Enter passcode"
-              aria-label="Admin passcode"
+              onChange={event => setPinInput(event.target.value.replace(/\D/g, "").slice(0, 6))}
+              placeholder="6-digit passcode"
+              aria-label="6-digit admin passcode"
               autoFocus
             />
-            <button className="primary-button" type="submit"><Unlock size={15} />Unlock</button>
+            {pinError && <small className="admin-lock-error">{pinError}</small>}
+            <button className="primary-button" type="submit" disabled={pinBusy || pinInput.length !== 6}>
+              <Unlock size={15} />{pinBusy ? "Checking..." : "Unlock Admin"}
+            </button>
           </form>
         </div>
       </section>
@@ -353,11 +528,9 @@ export function AdminPage({
           <p>Monitor registered users, manage workspace roles, publish announcements, and inspect runtime health.</p>
         </div>
         <div className="admin-head-actions">
-          {storedPin && (
-            <button className="secondary-button" onClick={() => setUnlocked(false)}>
-              <Lock size={14} />Lock console
-            </button>
-          )}
+          <button className="secondary-button" onClick={() => onUnlockedChange(false)}>
+            <Lock size={14} />Lock console
+          </button>
           <button className="secondary-button" onClick={exportAdminReport}>
             <ArrowDown size={14} />Export report
           </button>
@@ -460,14 +633,18 @@ export function AdminPage({
               <div className="admin-user-actions">
                 {user.id !== "local-owner" ? (
                   <>
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      onClick={() => toggleRole(user)}
-                      title={user.role === "admin" ? "Demote to member" : "Promote to admin"}
-                    >
-                      <Shield size={13} />{user.role === "admin" ? "Demote" : "Make admin"}
-                    </button>
+                    {isAllowlistedAdminEmail(user.email) ? (
+                      <span className="admin-owner-tag">Allowlisted Admin</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => toggleRole(user)}
+                        title="Admin role is restricted to the 2 allowlisted emails"
+                      >
+                        <Shield size={13} />Member
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="secondary-button"
@@ -486,7 +663,7 @@ export function AdminPage({
                     </button>
                   </>
                 ) : (
-                  <span className="admin-owner-tag">Primary owner</span>
+                  <span className="admin-owner-tag">Local workspace</span>
                 )}
               </div>
             </div>
@@ -529,22 +706,23 @@ export function AdminPage({
           </div>
         </form>
 
-        <form className="admin-panel" onSubmit={savePin}>
+        <form className="admin-panel" onSubmit={event => void savePin(event)}>
           <div className="admin-panel-head">
             <div>
-              <h3><Lock size={15} /> Console passcode</h3>
-              <p>{storedPin ? "Passcode protection is enabled." : "Set an optional passcode to lock the Admin Console."}</p>
+              <h3><Lock size={15} /> 6-digit Admin Passcode</h3>
+              <p>Required on every admin login (3 attempts max, 24-hour lockout on failure). Allowlisted: ezraambaw@gmail.com, axelapr7@gmail.com.</p>
             </div>
           </div>
           <div className="admin-inline-form">
             <input
               type="password"
+              inputMode="numeric"
+              maxLength={6}
               value={pinDraft}
-              onChange={event => setPinDraft(event.target.value)}
-              placeholder={storedPin ? "New passcode (blank removes)" : "Create 4+ char passcode"}
-              maxLength={32}
+              onChange={event => setPinDraft(event.target.value.replace(/\D/g, "").slice(0, 6))}
+              placeholder="New 6-digit numeric passcode"
             />
-            <button type="submit" className="primary-button">Save PIN</button>
+            <button type="submit" className="primary-button">Update 6-digit code</button>
           </div>
         </form>
       </div>

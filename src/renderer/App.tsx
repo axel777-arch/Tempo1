@@ -12,9 +12,28 @@ import type {
   ReminderPayload, SubtaskInput, Task, TaskActivity, TaskInput, TaskStats, TaskStatus,
 } from "../shared/types";
 import { AdminPage, loadAdminAnnouncement, syncCurrentUserToDirectory } from "./AdminPage";
+import { AuthSecurityModal } from "./AuthSecurityModal";
 import { authRedirectUri, isSupabaseConfigured, supabase } from "./auth";
 import { GlassDateTimePicker, GlassSelect } from "./GlassPickers";
 import { PrivacyPolicyPage } from "./PrivacyPolicyPage";
+import {
+  clearCredentialFailedAttempts,
+  clearSessionCredentialsVerified,
+  clearSessionEmailOtpVerified,
+  formatLockoutRemaining,
+  getAdminLockoutUntil,
+  getCredentialLockoutUntil,
+  getStoredUserCredentials,
+  hashUserPassword,
+  isAllowlistedAdminEmail,
+  isSessionCredentialsVerified,
+  isSessionEmailOtpVerified,
+  markSessionCredentialsVerified,
+  markSessionEmailOtpVerified,
+  recordFailedCredentialAttempt,
+  saveLocalUserCredentials,
+  verifyUserCredentials,
+} from "./security";
 import { isDesktopRuntime } from "./webBridge";
 
 type Page = "dashboard" | "calendar" | "tasks" | "focus" | "analysis" | "profile" | "admin" | "privacy" | "settings";
@@ -78,8 +97,17 @@ export default function App() {
   const [stats, setStats] = useState<TaskStats>(emptyStats);
   const [settings, setSettings] = useState<AppSettings>(emptySettings);
   const [accountUser, setAccountUser] = useState<User | null>(null);
+  const [emailOtpVerified, setEmailOtpVerified] = useState(false);
+  const [credentialsVerified, setCredentialsVerified] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [otpSending, setOtpSending] = useState(false);
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpCooldownSecs, setOtpCooldownSecs] = useState(0);
+  const [adminUnlocked, setAdminUnlocked] = useState(false);
+  const [adminLockoutUntil, setAdminLockoutUntil] = useState(0);
   const [authBusy, setAuthBusy] = useState(false);
   const processingAuthCallback = useRef(false);
+  const otpRequestedForKeyRef = useRef("");
   const [busy, setBusy] = useState(false);
   const [modalTask, setModalTask] = useState<Task | null | undefined>(undefined);
   const [draftScheduledAt, setDraftScheduledAt] = useState<string | null>(null);
@@ -113,9 +141,40 @@ export default function App() {
   } | null>(null);
   const islandRef = useRef<HTMLDivElement>(null);
 
+  const isAccountFullyVerified = Boolean(accountUser && emailOtpVerified && credentialsVerified);
+  const verifiedAccountUser = isAccountFullyVerified ? accountUser : null;
+  const canSeeAdmin = Boolean(
+    verifiedAccountUser &&
+      isAllowlistedAdminEmail(verifiedAccountUser.email) &&
+      !(adminLockoutUntil > Date.now()),
+  );
+
   useEffect(() => {
-    syncCurrentUserToDirectory(settings.profileName, accountUser);
-  }, [settings.profileName, accountUser]);
+    syncCurrentUserToDirectory(settings.profileName, verifiedAccountUser);
+  }, [settings.profileName, verifiedAccountUser]);
+
+  useEffect(() => {
+    if (page === "admin" && !canSeeAdmin) {
+      setPage("dashboard");
+    }
+  }, [page, canSeeAdmin]);
+
+  useEffect(() => {
+    if (adminLockoutUntil <= Date.now()) return;
+    const waitMs = Math.max(1000, adminLockoutUntil - Date.now() + 250);
+    const timer = window.setTimeout(() => {
+      setAdminLockoutUntil(getAdminLockoutUntil(accountUser?.email));
+    }, Math.min(waitMs, 60_000));
+    return () => window.clearTimeout(timer);
+  }, [adminLockoutUntil, accountUser?.email]);
+
+  useEffect(() => {
+    if (otpCooldownSecs <= 0) return;
+    const timer = window.setInterval(() => {
+      setOtpCooldownSecs(value => (value <= 1 ? 0 : value - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [otpCooldownSecs]);
 
   useEffect(() => {
     const onScroll = () => {
@@ -147,7 +206,80 @@ export default function App() {
     if (!client) return;
     let active = true;
     const showAuthError = (error: unknown) => {
-      if (active) setNotice(error instanceof Error ? error.message : "Unable to complete Google sign-in.");
+      const msg = error instanceof Error ? error.message : "Unable to complete Google sign-in.";
+      if (active) {
+        setAuthError(msg);
+        setNotice(msg);
+      }
+    };
+    const applySessionUser = (user: User | null) => {
+      if (!active) return;
+      if (!user) {
+        setAccountUser(null);
+        setEmailOtpVerified(false);
+        setCredentialsVerified(false);
+        setAdminUnlocked(false);
+        setAdminLockoutUntil(0);
+        setOtpSent(false);
+        otpRequestedForKeyRef.current = "";
+        return;
+      }
+      const credLockout = getCredentialLockoutUntil(user.email);
+      if (credLockout > 0) {
+        const msg = `Account login for ${user.email} is restricted for ${formatLockoutRemaining(credLockout)} after 3 failed attempts. Using TEMPO locally.`;
+        setAuthError(msg);
+        setNotice(msg);
+        clearSessionEmailOtpVerified();
+        clearSessionCredentialsVerified();
+        setAccountUser(null);
+        setEmailOtpVerified(false);
+        setCredentialsVerified(false);
+        setAdminUnlocked(false);
+        void client.auth.signOut();
+        return;
+      }
+      setAccountUser(user);
+      setEmailOtpVerified(isSessionEmailOtpVerified(user));
+      setCredentialsVerified(isSessionCredentialsVerified(user));
+      setAdminLockoutUntil(getAdminLockoutUntil(user.email));
+    };
+    const processWebOAuthUrl = async () => {
+      if (isDesktopRuntime) return;
+      const currentUrl = new URL(window.location.href);
+      const hashParams = new URLSearchParams(currentUrl.hash.replace(/^#/, ""));
+      const providerError =
+        currentUrl.searchParams.get("error_description") ||
+        currentUrl.searchParams.get("error") ||
+        hashParams.get("error_description") ||
+        hashParams.get("error");
+      const authCode = currentUrl.searchParams.get("code");
+
+      if (providerError) {
+        const cleaned = new URL(window.location.href);
+        cleaned.searchParams.delete("error");
+        cleaned.searchParams.delete("error_description");
+        cleaned.searchParams.delete("error_code");
+        cleaned.hash = "";
+        window.history.replaceState({}, document.title, `${cleaned.pathname}${cleaned.search}`);
+        setAuthError(providerError);
+        setNotice(providerError);
+        setPage("profile");
+        return;
+      }
+
+      if (authCode) {
+        const { data: existingSession } = await client.auth.getSession();
+        if (!existingSession.session) {
+          const { error } = await client.auth.exchangeCodeForSession(authCode);
+          if (error && !/code verifier|already/i.test(error.message)) {
+            setAuthError(error.message);
+            setNotice(error.message);
+          }
+        }
+        const cleaned = new URL(window.location.href);
+        cleaned.searchParams.delete("code");
+        window.history.replaceState({}, document.title, `${cleaned.pathname}${cleaned.search}${cleaned.hash}`);
+      }
     };
     const processPendingCallback = async () => {
       if (processingAuthCallback.current) return;
@@ -165,7 +297,7 @@ export default function App() {
         if (!code) throw new Error("Google sign-in did not return an authorization code.");
         const { error } = await client.auth.exchangeCodeForSession(code);
         if (error) throw error;
-        if (active) setNotice("Google account connected. Your tasks remain stored on this device.");
+        if (active) setNotice("Google verified. Complete email code & password verification.");
       } catch (error) {
         showAuthError(error);
       } finally {
@@ -173,15 +305,18 @@ export default function App() {
       }
     };
     const { data: { subscription } } = client.auth.onAuthStateChange((_event, session) => {
-      if (active) setAccountUser(session?.user ?? null);
+      applySessionUser(session?.user ?? null);
     });
     const unsubscribe = window.tempo.onAuthCallbackAvailable(() => {
       void processPendingCallback().catch(showAuthError);
     });
-    void client.auth.getSession().then(({ data, error }) => {
-      if (error) throw error;
-      if (active) setAccountUser(data.session?.user ?? null);
-    }).catch(showAuthError);
+    void processWebOAuthUrl()
+      .then(() => client.auth.getSession())
+      .then(({ data, error }) => {
+        if (error) throw error;
+        applySessionUser(data.session?.user ?? null);
+      })
+      .catch(showAuthError);
     void processPendingCallback().catch(showAuthError);
     return () => {
       active = false;
@@ -303,6 +438,7 @@ export default function App() {
         window.setTimeout(() => document.getElementById("task-search")?.focus(), 0);
       }
       if ((event.ctrlKey || event.metaKey) && !event.shiftKey && ["1", "2", "3", "4", "5", "6", "7", "8"].includes(event.key)) {
+        if (event.key === "7" && !canSeeAdmin) return;
         event.preventDefault();
         const shortcutPages: Record<string, Page> = {
           "1": "dashboard",
@@ -324,7 +460,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [isPopup]);
+  }, [isPopup, canSeeAdmin]);
 
   const activeTasks = useMemo(() => tasks.filter(task => task.status !== "completed"), [tasks]);
   const completedTasks = useMemo(() => tasks.filter(task => task.status === "completed"), [tasks]);
@@ -427,18 +563,51 @@ export default function App() {
 
   const signInWithGoogle = async () => {
     if (!supabase) return;
+    setAuthError("");
+    clearSessionEmailOtpVerified();
+    clearSessionCredentialsVerified();
+    setEmailOtpVerified(false);
+    setCredentialsVerified(false);
+    setAdminUnlocked(false);
+    setOtpSent(false);
+    otpRequestedForKeyRef.current = "";
+    try {
+      window.sessionStorage.removeItem("tempo.otpSentKey");
+    } catch {
+      // Ignore storage errors.
+    }
     setAuthBusy(true);
     try {
-      const { data, error } = await supabase.auth.signInWithOAuth({
-        provider: "google",
-        options: { redirectTo: authRedirectUri, skipBrowserRedirect: true },
-      });
-      if (error) throw error;
-      if (!data.url) throw new Error("Supabase did not return a Google sign-in URL.");
-      await window.tempo.openAuthUrl(data.url);
-      setNotice("Continue signing in in your browser.");
+      if (isDesktopRuntime) {
+        const { data, error } = await supabase.auth.signInWithOAuth({
+          provider: "google",
+          options: {
+            redirectTo: authRedirectUri,
+            skipBrowserRedirect: true,
+            queryParams: { prompt: "select_account" },
+          },
+        });
+        if (error) throw error;
+        if (!data.url) throw new Error("Supabase did not return a Google sign-in URL.");
+        await window.tempo.openAuthUrl(data.url);
+        setNotice("Continue signing in in your browser.");
+      } else {
+        const { data, error } = await supabase.auth.signInWithOAuth({
+          provider: "google",
+          options: {
+            redirectTo: authRedirectUri,
+            queryParams: { prompt: "select_account" },
+          },
+        });
+        if (error) throw error;
+        if (data?.url) {
+          window.location.assign(data.url);
+        }
+      }
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Unable to start Google sign-in.");
+      const msg = error instanceof Error ? error.message : "Unable to start Google sign-in.";
+      setAuthError(msg);
+      setNotice(msg);
     } finally {
       setAuthBusy(false);
     }
@@ -448,6 +617,18 @@ export default function App() {
     if (!supabase) return;
     setAuthBusy(true);
     try {
+      clearSessionEmailOtpVerified();
+      clearSessionCredentialsVerified();
+      setEmailOtpVerified(false);
+      setCredentialsVerified(false);
+      setAdminUnlocked(false);
+      setOtpSent(false);
+      otpRequestedForKeyRef.current = "";
+      try {
+        window.sessionStorage.removeItem("tempo.otpSentKey");
+      } catch {
+        // Ignore storage errors.
+      }
       const { error } = await supabase.auth.signOut();
       if (error) throw error;
       setNotice("Signed out. Your local tasks are unchanged.");
@@ -456,6 +637,124 @@ export default function App() {
     } finally {
       setAuthBusy(false);
     }
+  };
+
+  const sendEmailOtpCode = useCallback(async () => {
+    if (!supabase || !accountUser?.email) return;
+    setOtpSending(true);
+    setAuthError("");
+    try {
+      const { error } = await supabase.auth.signInWithOtp({
+        email: accountUser.email,
+        options: { shouldCreateUser: true },
+      });
+      if (error) {
+        const match = /after (\d+) second/i.exec(error.message);
+        if (match) {
+          setOtpCooldownSecs(Number(match[1]));
+          setOtpSent(true);
+        }
+        throw error;
+      }
+      setOtpSent(true);
+      setOtpCooldownSecs(60);
+      setNotice(`6-digit verification code sent to ${accountUser.email}.`);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unable to send 6-digit verification email.";
+      setAuthError(msg);
+    } finally {
+      setOtpSending(false);
+    }
+  }, [accountUser]);
+
+  useEffect(() => {
+    if (!supabase || !accountUser?.email || emailOtpVerified || isPopup || isTimerOverlay) return;
+    const key = `${accountUser.id}:${accountUser.last_sign_in_at ?? ""}`;
+    if (otpRequestedForKeyRef.current === key) return;
+    try {
+      if (window.sessionStorage.getItem("tempo.otpSentKey") === key) {
+        otpRequestedForKeyRef.current = key;
+        setOtpSent(true);
+        return;
+      }
+      window.sessionStorage.setItem("tempo.otpSentKey", key);
+    } catch {
+      // Ignore storage errors.
+    }
+    otpRequestedForKeyRef.current = key;
+    void sendEmailOtpCode();
+  }, [accountUser, emailOtpVerified, isPopup, isTimerOverlay, sendEmailOtpCode]);
+
+  const verifyEmailOtpCode = async (code: string) => {
+    if (!supabase || !accountUser?.email) throw new Error("No Google email session found.");
+    const { data, error } = await supabase.auth.verifyOtp({
+      email: accountUser.email,
+      token: code,
+      type: "email",
+    });
+    if (error) throw error;
+    const verifiedUser = data.user ?? accountUser;
+    markSessionEmailOtpVerified(verifiedUser);
+    setAccountUser(verifiedUser);
+    setEmailOtpVerified(true);
+    setAuthError("");
+    setNotice("Email verified. Next, complete your username & password.");
+  };
+
+  const createAccountCredentials = async (username: string, password: string) => {
+    if (!supabase || !accountUser?.email) throw new Error("No verified Google session.");
+    const cleanUser = username.trim();
+    const passwordHash = await hashUserPassword(accountUser.email, password);
+    const updatedAt = new Date().toISOString();
+    const { data, error } = await supabase.auth.updateUser({
+      data: {
+        tempo_username: cleanUser,
+        tempo_password_hash: passwordHash,
+        tempo_credentials_updated_at: updatedAt,
+      },
+    });
+    if (error) throw error;
+    const updatedUser = data.user ?? accountUser;
+    saveLocalUserCredentials(accountUser.email, {
+      username: cleanUser,
+      passwordHash,
+      updatedAt,
+    });
+    markSessionEmailOtpVerified(updatedUser);
+    markSessionCredentialsVerified(updatedUser);
+    setAccountUser(updatedUser);
+    setEmailOtpVerified(true);
+    setCredentialsVerified(true);
+    setAuthError("");
+    if (!settings.profileName.trim()) {
+      void updateSettings({ profileName: cleanUser });
+    }
+    setNotice(`Account secured as @${cleanUser}.`);
+  };
+
+  const verifyAccountCredentials = async (usernameInput: string, passwordInput: string) => {
+    if (!accountUser?.email) throw new Error("No verified Google session.");
+    const ok = await verifyUserCredentials(accountUser, usernameInput, passwordInput);
+    if (ok) {
+      clearCredentialFailedAttempts(accountUser.email);
+      markSessionCredentialsVerified(accountUser);
+      setCredentialsVerified(true);
+      setAuthError("");
+      setAdminLockoutUntil(getAdminLockoutUntil(accountUser.email));
+      setNotice("Google account and credentials verified.");
+      return;
+    }
+    const result = recordFailedCredentialAttempt(accountUser.email);
+    if (result.lockedUntil > 0) {
+      const lockoutMsg = `Too many failed username/password attempts. Login for ${accountUser.email} is restricted for ${formatLockoutRemaining(result.lockedUntil)}; using TEMPO as a local user.`;
+      await signOut();
+      setAuthError(lockoutMsg);
+      setNotice(lockoutMsg);
+      return;
+    }
+    throw new Error(
+      `Incorrect username or password. ${result.attemptsRemaining} attempt${result.attemptsRemaining === 1 ? "" : "s"} remaining before 24-hour lockout.`,
+    );
   };
   const postpone = async (task: Task) => {
     const tomorrow = new Date();
@@ -616,7 +915,7 @@ export default function App() {
     { id: "focus", label: "Focus", icon: Clock3, shortcut: "4" },
     { id: "analysis", label: "Statistics", icon: TrendingUp, shortcut: "5" },
     { id: "profile", label: "Profile", icon: UserRound, shortcut: "6" },
-    { id: "admin", label: "Admin", icon: ShieldCheck, shortcut: "7" },
+    ...(canSeeAdmin ? [{ id: "admin" as Page, label: "Admin", icon: ShieldCheck, shortcut: "7" }] : []),
   ];
   const pageTitle = { dashboard: "Dashboard", calendar: "Calendar", tasks: "My Tasks", focus: "Focus", analysis: "Statistics", profile: "Profile", admin: "Admin", privacy: "Privacy Policy", settings: "Settings" }[page];
   const dueDone = dueToday.filter(t => t.status === "completed").length;
@@ -978,21 +1277,33 @@ export default function App() {
               settings={settings}
               stats={stats}
               onChange={updateSettings}
-              user={accountUser}
+              user={verifiedAccountUser}
+              pendingEmail={accountUser && !isAccountFullyVerified ? accountUser.email ?? null : null}
               authConfigured={isSupabaseConfigured}
               authBusy={authBusy}
+              authError={authError}
               onGoogleSignIn={signInWithGoogle}
               onSignOut={signOut}
               onOpenPrivacy={() => setPage("privacy")}
             />
           )}
           {page === "privacy" && <PrivacyPolicyPage onBack={() => setPage("profile")} />}
-          {page === "admin" && (
+          {page === "admin" && canSeeAdmin && (
             <AdminPage
               settings={settings}
               stats={stats}
-              accountUser={accountUser}
+              accountUser={verifiedAccountUser}
               announcement={announcement}
+              unlocked={adminUnlocked}
+              onUnlockedChange={setAdminUnlocked}
+              onLockout={untilMs => {
+                setAdminLockoutUntil(untilMs);
+                setAdminUnlocked(false);
+                setPage("dashboard");
+                setNotice(
+                  `3 incorrect admin passcode attempts. Admin login is restricted for ${formatLockoutRemaining(untilMs)}; using TEMPO as a normal user.`,
+                );
+              }}
               onAnnouncementChange={setAnnouncement}
               onNotify={setNotice}
             />
@@ -1040,6 +1351,22 @@ export default function App() {
             setConfirmPrompt(null);
             void action();
           }}
+        />
+      )}
+      {accountUser && !isAccountFullyVerified && (
+        <AuthSecurityModal
+          user={accountUser}
+          emailVerified={emailOtpVerified}
+          otpSending={otpSending}
+          otpCooldownSecs={otpCooldownSecs}
+          otpSent={otpSent}
+          authError={authError}
+          interfaceScale={settings.interfaceScale}
+          onSendOtp={sendEmailOtpCode}
+          onVerifyOtp={verifyEmailOtpCode}
+          onCreateCredentials={createAccountCredentials}
+          onVerifyCredentials={verifyAccountCredentials}
+          onSignOut={signOut}
         />
       )}
       {expiredTaskPrompt && expiredTaskPrompt.status !== "completed" && (
@@ -2452,13 +2779,14 @@ function SettingsPage({ settings, onChange, onDataAction }: {
   );
 }
 
-function ProfilePage({ settings, stats, onChange, user, authConfigured, authBusy, onGoogleSignIn, onSignOut, onOpenPrivacy }: {
+function ProfilePage({ settings, stats, onChange, user, pendingEmail, authConfigured, authBusy, authError, onGoogleSignIn, onSignOut, onOpenPrivacy }: {
   settings: AppSettings; stats: TaskStats; onChange: (patch: Partial<AppSettings>) => void;
-  user: User | null; authConfigured: boolean; authBusy: boolean;
+  user: User | null; pendingEmail: string | null; authConfigured: boolean; authBusy: boolean; authError: string;
   onGoogleSignIn: () => void; onSignOut: () => void; onOpenPrivacy: () => void;
 }) {
   const [name, setName] = useState(settings.profileName);
   useEffect(() => setName(settings.profileName), [settings.profileName]);
+  const storedCreds = getStoredUserCredentials(user);
 
   return (
     <section className="content-page profile-page">
@@ -2494,25 +2822,38 @@ function ProfilePage({ settings, stats, onChange, user, authConfigured, authBusy
 
         <section className="profile-card profile-account-card">
           <div className="profile-identity">
-            <div className="profile-avatar">{user?.email?.charAt(0).toUpperCase() || "G"}</div>
+            <div className="profile-avatar">{(user?.email || pendingEmail || "G").charAt(0).toUpperCase()}</div>
             <div>
-              <span className="eyebrow">{user ? "ONLINE ACCOUNT" : "OPTIONAL ACCOUNT"}</span>
-              <h2>{user?.user_metadata?.full_name || user?.email || "Connect Google"}</h2>
-              <p>{user ? "Signed in on this device. Tasks stay local." : "Optional identity only; tasks are never uploaded."}</p>
+              <span className="eyebrow">{user ? "VERIFIED ACCOUNT" : pendingEmail ? "VERIFICATION PENDING" : "OPTIONAL ACCOUNT"}</span>
+              <h2>{storedCreds?.username ? `@${storedCreds.username}` : user?.user_metadata?.full_name || user?.email || pendingEmail || "Connect Google"}</h2>
+              <p>
+                {user
+                  ? "Email OTP + Username/Password verified. Tasks stay local."
+                  : pendingEmail
+                    ? "Complete 6-digit email code & credentials to finish signing in."
+                    : "Requires Google + 6-digit email code + username & password."}
+              </p>
             </div>
             <span className={`local-badge${user ? " connected-badge" : ""}`}>
-              <span className="status-dot" />{user ? "Connected" : "Not connected"}
+              <span className="status-dot" />{user ? "Verified" : pendingEmail ? "Pending" : "Not connected"}
             </span>
           </div>
+          {authError && <div className="profile-auth-error" role="alert">{authError}</div>}
           <div className="profile-auth-controls">
             {!authConfigured ? (
-              <p className="profile-auth-help">Add your Supabase URL and publishable key to <code>.env.local</code>, then restart the app.</p>
+              <p className="profile-auth-help">
+                {isDesktopRuntime
+                  ? <>Add <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> to <code>.env.local</code>, then rebuild/restart.</>
+                  : <>Add <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> in Vercel Environment Variables, add <code>{authRedirectUri}</code> to Supabase Redirect URLs, and redeploy.</>}
+              </p>
             ) : user ? (
               <>
                 <div className="profile-readonly">
                   <span>Email address</span>
                   <strong>{user.email || "Unavailable"}</strong>
-                  <small>Account created {new Date(user.created_at).toLocaleDateString()}</small>
+                  <small>
+                    {storedCreds?.username ? `@${storedCreds.username} · ` : ""}Account created {new Date(user.created_at).toLocaleDateString()}
+                  </small>
                 </div>
                 <button className="profile-auth-button" disabled={authBusy} onClick={onSignOut}>
                   {authBusy ? "Please wait..." : "Sign out"}
