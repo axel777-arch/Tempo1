@@ -14,8 +14,10 @@ import type {
 import { AdminPage, loadAdminAnnouncement, syncCurrentUserToDirectory } from "./AdminPage";
 import { authRedirectUri, isSupabaseConfigured, supabase } from "./auth";
 import { GlassDateTimePicker, GlassSelect } from "./GlassPickers";
+import { PrivacyPolicyPage } from "./PrivacyPolicyPage";
+import { isDesktopRuntime } from "./webBridge";
 
-type Page = "dashboard" | "calendar" | "tasks" | "focus" | "analysis" | "profile" | "admin" | "settings";
+type Page = "dashboard" | "calendar" | "tasks" | "focus" | "analysis" | "profile" | "admin" | "privacy" | "settings";
 type CalendarView = "month" | "week" | "day";
 type AnalysisPeriod = 7 | 30 | 90;
 
@@ -68,7 +70,9 @@ export default function App() {
   const queryParams = new URLSearchParams(window.location.search);
   const isPopup = queryParams.has("popup");
   const isTimerOverlay = queryParams.has("timer");
-  const [page, setPage] = useState<Page>("dashboard");
+  const [page, setPage] = useState<Page>(() =>
+    window.location.pathname === "/privacy" || window.location.hash === "#privacy" ? "privacy" : "dashboard",
+  );
   const [tasks, setTasks] = useState<Task[]>([]);
   const [activity, setActivity] = useState<TaskActivity[]>([]);
   const [stats, setStats] = useState<TaskStats>(emptyStats);
@@ -614,7 +618,7 @@ export default function App() {
     { id: "profile", label: "Profile", icon: UserRound, shortcut: "6" },
     { id: "admin", label: "Admin", icon: ShieldCheck, shortcut: "7" },
   ];
-  const pageTitle = { dashboard: "Dashboard", calendar: "Calendar", tasks: "My Tasks", focus: "Focus", analysis: "Statistics", profile: "Profile", admin: "Admin", settings: "Settings" }[page];
+  const pageTitle = { dashboard: "Dashboard", calendar: "Calendar", tasks: "My Tasks", focus: "Focus", analysis: "Statistics", profile: "Profile", admin: "Admin", privacy: "Privacy Policy", settings: "Settings" }[page];
   const dueDone = dueToday.filter(t => t.status === "completed").length;
   const duePct = dueToday.length ? Math.round((dueDone / dueToday.length) * 100) : 0;
   const activeTimerExists = Boolean(timedTask || focusRunning);
@@ -979,8 +983,10 @@ export default function App() {
               authBusy={authBusy}
               onGoogleSignIn={signInWithGoogle}
               onSignOut={signOut}
+              onOpenPrivacy={() => setPage("privacy")}
             />
           )}
+          {page === "privacy" && <PrivacyPolicyPage onBack={() => setPage("profile")} />}
           {page === "admin" && (
             <AdminPage
               settings={settings}
@@ -2446,10 +2452,10 @@ function SettingsPage({ settings, onChange, onDataAction }: {
   );
 }
 
-function ProfilePage({ settings, stats, onChange, user, authConfigured, authBusy, onGoogleSignIn, onSignOut }: {
+function ProfilePage({ settings, stats, onChange, user, authConfigured, authBusy, onGoogleSignIn, onSignOut, onOpenPrivacy }: {
   settings: AppSettings; stats: TaskStats; onChange: (patch: Partial<AppSettings>) => void;
   user: User | null; authConfigured: boolean; authBusy: boolean;
-  onGoogleSignIn: () => void; onSignOut: () => void;
+  onGoogleSignIn: () => void; onSignOut: () => void; onOpenPrivacy: () => void;
 }) {
   const [name, setName] = useState(settings.profileName);
   useEffect(() => setName(settings.profileName), [settings.profileName]);
@@ -2535,6 +2541,16 @@ function ProfilePage({ settings, stats, onChange, user, authConfigured, authBusy
         <div>
           <strong>Private by design</strong>
           <p>Your Google account email is handled by Supabase for sign-in only. All tasks remain in the local SQLite database on this device.</p>
+          <a
+            href={isDesktopRuntime ? "#privacy" : "/privacy"}
+            className="profile-privacy-link"
+            onClick={event => {
+              event.preventDefault();
+              onOpenPrivacy();
+            }}
+          >
+            Privacy Policy
+          </a>
         </div>
       </div>
     </section>
