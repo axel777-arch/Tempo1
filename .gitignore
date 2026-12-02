@@ -1,16 +1,12 @@
 node_modules/
 dist/
 dist-electron/
-release/*
-!release/TEMPO-1.5.0-Electron/
-release/TEMPO-1.5.0-Electron/*
+release/
 *.exe
 *.exe.blockmap
 *.blockmap
 *.zip
 *.mp4
-!release/TEMPO-1.5.0-Electron/TEMPO Setup 1.5.0.exe
-!release/TEMPO-1.5.0-Electron/tempo-1.5.0.zip
 desktop/TempoDesktop/bin/
 desktop/TempoDesktop/obj/
 desktop/TempoTests/bin/
