@@ -1,10 +1,10 @@
 {
-  "name": "taskline",
-  "version": "1.1.0",
+  "name": "tempo",
+  "version": "1.5.0",
   "private": true,
-  "author": "TASKLINE",
-  "description": "A local-first desktop productivity and accountability app.",
   "main": "dist-electron/main/main.js",
+  "author": "TEMPO",
+  "description": "A local-first task and time management app.",
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
     "build": "npm run build:renderer && npm run build:electron",
@@ -12,34 +12,39 @@
     "build:electron": "tsc -p tsconfig.electron.json",
     "start": "electron .",
     "dist": "npm run build && electron-builder --win nsis",
+    "dist:linux": "npm run build && electron-builder --linux zip",
+    "dist:all": "npm run build && electron-builder --win nsis --linux zip",
+    "start:linux": "npm run build && electron .",
+    "test": "node scripts/dotnet.js run --project desktop/TempoTests/TempoTests.csproj -c Release",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json"
   },
   "dependencies": {
-    "better-sqlite3": "^12.2.0",
+    "@supabase/supabase-js": "^2.119.2",
     "electron-updater": "^6.8.11",
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "sql.js": "^1.17.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.15.30",
     "@types/react": "^18.3.23",
     "@types/react-dom": "^18.3.7",
+    "@types/sql.js": "^1.16.1",
     "@vitejs/plugin-react": "^4.6.0",
     "concurrently": "^9.2.0",
     "cross-env": "^7.0.3",
-    "electron": "^37.2.0",
-    "electron-builder": "^26.0.12",
+    "electron": "37.2.0",
+    "electron-builder": "^26.18.0",
     "typescript": "^5.8.3",
     "vite": "^6.3.5",
     "wait-on": "^8.0.3"
   },
   "build": {
-    "appId": "com.taskline.desktop",
-    "productName": "TASKLINE",
+    "appId": "com.taskline.tempo",
+    "productName": "TEMPO",
     "directories": {
-      "output": "release"
+      "output": "release/TEMPO-1.5.0-Electron"
     },
     "files": [
       "dist/**/*",
@@ -49,14 +54,24 @@
     ],
     "asar": true,
     "win": {
-      "target": "nsis",
-      "icon": "assets/taskline.ico"
+      "target": [
+        "nsis"
+      ],
+      "icon": "assets/tempo.ico"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
+    },
+    "linux": {
+      "target": [
+        "zip"
+      ],
+      "category": "Office",
+      "icon": "assets/tempo-icon.png",
+      "executableName": "tempo"
     },
     "publish": [
       {

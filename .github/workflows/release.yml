@@ -20,6 +20,17 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - run: npx electron-builder --win nsis --publish always
+      - run: npx electron-builder --win nsis --linux zip
+      - name: Publish Windows and Linux packages
+        shell: pwsh
+        run: |
+          $version = node -p "require('./package.json').version"
+          $releaseDir = "release/TEMPO-$version-Electron"
+          gh release create $env:GITHUB_REF_NAME `
+            "$releaseDir/TEMPO Setup $version.exe" `
+            "$releaseDir/TEMPO Setup $version.exe.blockmap" `
+            "$releaseDir/tempo-$version.zip" `
+            "$releaseDir/latest.yml" `
+            --title "TEMPO $env:GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

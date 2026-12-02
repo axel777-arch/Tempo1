@@ -13,14 +13,35 @@ export interface Task {
   category: string;
   recurrence: Recurrence;
   recurrenceIntervalDays: number;
+  project: string;
+  tags: string[];
+  subtasks: Subtask[];
+  dependencies: string[];
   status: TaskStatus;
   completedToday: boolean;
   reminderAt: string | null;
   createdAt: string;
   completedAt: string | null;
   startedAt: string | null;
+  timerSeconds: number;
+  completionCount: number;
   postponeCount: number;
   manualOrder: number | null;
+}
+
+export interface MiniTimerState {
+  kind: "task" | "focus";
+  taskId: string | null;
+  title: string;
+  remainingSeconds: number;
+  running: boolean;
+  updatedAt: number;
+}
+
+export interface MiniTimerAction {
+  type: "pause" | "resume" | "terminate" | "open";
+  taskId?: string | null;
+  kind?: "task" | "focus";
 }
 
 export interface TaskInput {
@@ -33,10 +54,40 @@ export interface TaskInput {
   category?: string;
   recurrence?: Recurrence;
   recurrenceIntervalDays?: number;
+  project?: string;
+  tags?: string[];
+  subtasks?: SubtaskInput[];
+  dependencies?: string[];
   reminderAt?: string | null;
 }
 
+export interface Subtask {
+  id: string;
+  title: string;
+  completed: boolean;
+}
+
+export interface SubtaskInput {
+  id?: string;
+  title: string;
+  completed?: boolean;
+}
+
+export interface FocusSession {
+  id: string;
+  taskId: string | null;
+  startedAt: string;
+  endedAt: string;
+  durationSeconds: number;
+  completed: boolean;
+}
+
 export interface AppSettings {
+  profileName: string;
+  sidebarPinned: boolean;
+  appearanceMode: "light" | "dark";
+  appearancePalette: "neutral" | "forest" | "ocean" | "lavender" | "sand" |
+    "midnight" | "forest-night" | "ocean-depth" | "violet-night" | "ember";
   launchOnStartup: boolean;
   startMinimized: boolean;
   minimizeToTray: boolean;
@@ -54,6 +105,7 @@ export interface AppSettings {
   automaticPrioritization: boolean;
   defaultPriority: Priority;
   defaultDurationMins: number;
+  focusDurationMins: number;
   quietStartHour: number;
   quietEndHour: number;
 }
@@ -69,6 +121,17 @@ export interface TaskStats {
   averageCompletionMins: number | null;
 }
 
+export interface TaskActivity {
+  taskId: string;
+  title: string;
+  category: string;
+  priority: Priority;
+  scheduledAt: string | null;
+  deadlineAt: string | null;
+  event: "created" | "completed";
+  occurredAt: string;
+}
+
 export interface ReminderPayload {
   title: string;
   message: string;
@@ -76,13 +139,18 @@ export interface ReminderPayload {
   kind: "hourly" | "deadline" | "overdue" | "scheduled" | "planning" | "summary" | "missed" | "risk";
 }
 
-export interface TasklineApi {
+export interface TempoApi {
   listTasks(): Promise<Task[]>;
   createTask(input: TaskInput): Promise<Task>;
   updateTask(id: string, input: TaskInput): Promise<Task>;
   setTaskStatus(id: string, status: TaskStatus): Promise<Task>;
+  pauseTaskTimer(id: string): Promise<Task>;
   deleteTask(id: string): Promise<void>;
   reorderTasks(ids: string[]): Promise<void>;
+  replaceSubtasks(taskId: string, subtasks: SubtaskInput[]): Promise<Subtask[]>;
+  setTaskDependencies(taskId: string, dependencies: string[]): Promise<void>;
+  recordFocusSession(taskId: string | null, durationSeconds: number, completed: boolean): Promise<FocusSession>;
+  listFocusSessions(): Promise<FocusSession[]>;
   exportTasks(): Promise<boolean>;
   importTasks(): Promise<number>;
   createBackup(): Promise<boolean>;
@@ -91,16 +159,28 @@ export interface TasklineApi {
   getSettings(): Promise<AppSettings>;
   updateSettings(settings: Partial<AppSettings>): Promise<AppSettings>;
   getStats(): Promise<TaskStats>;
+  getTaskActivity(): Promise<TaskActivity[]>;
+  getAuthStorageItem(key: string): Promise<string | null>;
+  setAuthStorageItem(key: string, value: string): Promise<void>;
+  removeAuthStorageItem(key: string): Promise<void>;
+  openAuthUrl(url: string): Promise<void>;
+  takeAuthCallback(): Promise<string | null>;
+  onAuthCallbackAvailable(callback: () => void): () => void;
+  onUpdateAvailable(callback: (version: string) => void): () => void;
   snoozeReminder(): Promise<void>;
   resizeReminder(height: number): void;
   dismissWindow(): void;
   openMain(): void;
   onReminder(callback: (reminder: ReminderPayload) => void): () => void;
   onReminderHide(callback: () => void): () => void;
+  syncMiniTimer(state: MiniTimerState | null): void;
+  onMiniTimer(callback: (state: MiniTimerState | null) => void): () => void;
+  sendMiniTimerAction(action: MiniTimerAction): void;
+  onMiniTimerAction(callback: (action: MiniTimerAction) => void): () => void;
 }
 
 declare global {
   interface Window {
-    taskline: TasklineApi;
+    tempo: TempoApi;
   }
 }

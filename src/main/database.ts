@@ -1,11 +1,25 @@
-import Database from "better-sqlite3";
 import { app } from "electron";
 import { randomUUID } from "node:crypto";
-import { copyFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AppSettings, Priority, Recurrence, Task, TaskInput, TaskStats, TaskStatus } from "../shared/types";
+import initSqlJs from "sql.js";
+import type {
+  AppSettings, FocusSession, Priority, Recurrence, SubtaskInput, Task, TaskActivity,
+  TaskInput, TaskStats, TaskStatus,
+} from "../shared/types";
+
+type SqlJsStatic = Awaited<ReturnType<typeof initSqlJs>>;
+type SqlJsConnection = InstanceType<SqlJsStatic["Database"]>;
+type SqlJsStatement = ReturnType<SqlJsConnection["prepare"]>;
+type SqlBindParams = Parameters<SqlJsStatement["bind"]>[0];
+type SqlValue = string | number | boolean | null | Uint8Array;
+type SqlParameters = SqlValue | Record<string, SqlValue>;
 
 const defaults: AppSettings = {
+  profileName: "",
+  sidebarPinned: false,
+  appearanceMode: "dark",
+  appearancePalette: "midnight",
   launchOnStartup: true,
   startMinimized: false,
   minimizeToTray: true,
@@ -23,17 +37,143 @@ const defaults: AppSettings = {
   automaticPrioritization: true,
   defaultPriority: "normal",
   defaultDurationMins: 30,
+  focusDurationMins: 25,
   quietStartHour: 22,
   quietEndHour: 7,
 };
 
-let db: Database.Database;
+class SqlStatement {
+  constructor(
+    private readonly statement: SqlJsStatement,
+    private readonly connection: SqlJsConnection,
+    private readonly persist: () => void,
+  ) {}
+
+  run(...parameters: SqlParameters[]): { changes: number } {
+    const [first, ...rest] = parameters;
+    const values = first !== null && typeof first === "object" && !ArrayBuffer.isView(first)
+      ? Object.fromEntries(Object.entries(first).map(([key, value]) => [key.startsWith("@") ? key : `@${key}`, value]))
+      : parameters.length > 0 ? [first, ...rest] : null;
+    try {
+      this.statement.run(values as SqlBindParams);
+      const result = { changes: this.connection.getRowsModified() };
+      this.persist();
+      return result;
+    } finally {
+      this.statement.reset();
+    }
+  }
+
+  get(...parameters: SqlParameters[]): Record<string, unknown> | undefined {
+    const [first, ...rest] = parameters;
+    const values = first !== null && typeof first === "object" && !ArrayBuffer.isView(first)
+      ? Object.fromEntries(Object.entries(first).map(([key, value]) => [key.startsWith("@") ? key : `@${key}`, value]))
+      : parameters.length > 0 ? [first, ...rest] : null;
+    try {
+      this.statement.bind(values as SqlBindParams);
+      return this.statement.step() ? this.statement.getAsObject() : undefined;
+    } finally {
+      this.statement.reset();
+    }
+  }
+
+  all(...parameters: SqlParameters[]): Record<string, unknown>[] {
+    const [first, ...rest] = parameters;
+    const values = first !== null && typeof first === "object" && !ArrayBuffer.isView(first)
+      ? Object.fromEntries(Object.entries(first).map(([key, value]) => [key.startsWith("@") ? key : `@${key}`, value]))
+      : parameters.length > 0 ? [first, ...rest] : null;
+    const results: Record<string, unknown>[] = [];
+    try {
+      this.statement.bind(values as SqlBindParams);
+      while (this.statement.step()) results.push(this.statement.getAsObject());
+      return results;
+    } finally {
+      this.statement.reset();
+    }
+  }
+}
+
+class SqlDatabase {
+  private transactionDepth = 0;
+
+  constructor(
+    private readonly connection: SqlJsConnection,
+    private readonly path: string,
+    private readonly persistOnClose = true,
+  ) {}
+
+  get open(): boolean { return true; }
+  exec(sql: string): void {
+    this.connection.exec(sql);
+    this.persistIfOutsideTransaction();
+  }
+  prepare(sql: string): SqlStatement {
+    return new SqlStatement(this.connection.prepare(sql), this.connection, () => this.persistIfOutsideTransaction());
+  }
+  pragma(sql: string): Record<string, unknown>[] { return this.prepare(`PRAGMA ${sql}`).all(); }
+  backup(path: string): Promise<number> {
+    writeFileSync(path, this.connection.export());
+    return Promise.resolve(0);
+  }
+  close(): void {
+    if (this.persistOnClose) this.persist();
+    this.connection.close();
+  }
+
+  transaction<TArgs extends unknown[], TResult>(operation: (...args: TArgs) => TResult): (...args: TArgs) => TResult {
+    return (...args) => {
+      const isOuterTransaction = this.transactionDepth === 0;
+      const savepoint = `tempo_tx_${this.transactionDepth}`;
+      this.exec(isOuterTransaction ? "BEGIN" : `SAVEPOINT ${savepoint}`);
+      this.transactionDepth++;
+      let committed = false;
+      try {
+        const result = operation(...args);
+        this.exec(isOuterTransaction ? "COMMIT" : `RELEASE SAVEPOINT ${savepoint}`);
+        committed = true;
+        return result;
+      } catch (error) {
+        if (isOuterTransaction) this.exec("ROLLBACK");
+        else {
+          this.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          this.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        }
+        throw error;
+      } finally {
+        this.transactionDepth--;
+        if (isOuterTransaction && committed) this.persist();
+      }
+    };
+  }
+
+  private persistIfOutsideTransaction(): void {
+    if (this.transactionDepth === 0 && this.persistOnClose) this.persist();
+  }
+
+  private persist(): void {
+    const temporaryPath = `${this.path}.tmp`;
+    writeFileSync(temporaryPath, this.connection.export());
+    renameSync(temporaryPath, this.path);
+  }
+}
+
+let db: SqlDatabase;
 let databasePath: string;
+let sqlJs: SqlJsStatic | undefined;
+
+export async function initializeSqlJs(): Promise<void> {
+  sqlJs = await initSqlJs({
+    locateFile: filename => join(__dirname, "../../node_modules/sql.js/dist", filename),
+  });
+}
 
 export function initializeDatabase(): void {
+  if (!sqlJs) throw new Error("SQLite is not initialized.");
   databasePath = join(app.getPath("userData"), "taskline.sqlite");
-  db = new Database(databasePath);
-  db.pragma("journal_mode = WAL");
+  const connection = existsSync(databasePath)
+    ? new sqlJs.Database(readFileSync(databasePath))
+    : new sqlJs.Database();
+  db = new SqlDatabase(connection, databasePath);
   db.pragma("foreign_keys = ON");
   db.exec(`
     CREATE TABLE IF NOT EXISTS tasks (
@@ -52,8 +192,11 @@ export function initializeDatabase(): void {
       created_at TEXT NOT NULL,
       completed_at TEXT,
       started_at TEXT,
+      timer_seconds INTEGER NOT NULL DEFAULT 0,
       postpone_count INTEGER NOT NULL DEFAULT 0,
-      manual_order INTEGER
+      manual_order INTEGER,
+      project TEXT NOT NULL DEFAULT '',
+      tags TEXT NOT NULL DEFAULT '[]'
     );
     CREATE TABLE IF NOT EXISTS task_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,6 +216,22 @@ export function initializeDatabase(): void {
       task_id TEXT,
       sent_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS subtasks (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL, title TEXT NOT NULL,
+      completed INTEGER NOT NULL DEFAULT 0, manual_order INTEGER,
+      FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS task_dependencies (
+      task_id TEXT NOT NULL, depends_on_id TEXT NOT NULL,
+      PRIMARY KEY(task_id, depends_on_id),
+      FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+      FOREIGN KEY(depends_on_id) REFERENCES tasks(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS focus_sessions (
+      id TEXT PRIMARY KEY, task_id TEXT, started_at TEXT NOT NULL, ended_at TEXT NOT NULL,
+      duration_seconds INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
+    );
     CREATE INDEX IF NOT EXISTS tasks_status_deadline ON tasks(status, deadline_at);
     CREATE INDEX IF NOT EXISTS tasks_status_completed_at ON tasks(status, completed_at);
     CREATE INDEX IF NOT EXISTS tasks_scheduled_at ON tasks(scheduled_at);
@@ -85,6 +244,15 @@ export function initializeDatabase(): void {
   }
   if (!taskColumns.some(column => column.name === "recurrence_interval_days")) {
     db.exec("ALTER TABLE tasks ADD COLUMN recurrence_interval_days INTEGER NOT NULL DEFAULT 1");
+  }
+  if (!taskColumns.some(column => column.name === "project")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN project TEXT NOT NULL DEFAULT ''");
+  }
+  if (!taskColumns.some(column => column.name === "tags")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!taskColumns.some(column => column.name === "timer_seconds")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN timer_seconds INTEGER NOT NULL DEFAULT 0");
   }
   db.prepare(`
     DELETE FROM tasks
@@ -164,8 +332,12 @@ function refreshDailyTasks(now = new Date()): void {
 }
 
 function rowToTask(row: Record<string, unknown>, completedToday: boolean): Task {
+  const id = String(row.id);
+  let tags: string[] = [];
+  try { tags = JSON.parse(String(row.tags ?? "[]")); }
+  catch { tags = []; }
   return {
-    id: String(row.id),
+    id,
     title: String(row.title),
     description: String(row.description ?? ""),
     priority: row.priority as Priority,
@@ -173,6 +345,16 @@ function rowToTask(row: Record<string, unknown>, completedToday: boolean): Task 
     scheduledAt: row.scheduled_at as string | null,
     durationMins: Number(row.duration_mins),
     category: String(row.category ?? ""),
+    project: String(row.project ?? ""),
+    tags,
+    subtasks: db.prepare("SELECT id, title, completed FROM subtasks WHERE task_id = ? ORDER BY manual_order, rowid")
+      .all(id).map(item => ({
+        id: String((item as { id: string }).id),
+        title: String((item as { title: string }).title),
+        completed: Boolean((item as { completed: number }).completed),
+      })),
+    dependencies: (db.prepare("SELECT depends_on_id FROM task_dependencies WHERE task_id = ?")
+      .all(id) as { depends_on_id: string }[]).map(item => item.depends_on_id),
     recurrence: (row.recurrence ?? "none") as Recurrence,
     recurrenceIntervalDays: Number(row.recurrence_interval_days ?? 1),
     status: row.status as TaskStatus,
@@ -181,22 +363,35 @@ function rowToTask(row: Record<string, unknown>, completedToday: boolean): Task 
     createdAt: String(row.created_at),
     completedAt: row.completed_at as string | null,
     startedAt: row.started_at as string | null,
+    timerSeconds: Number(row.timer_seconds ?? 0),
+    completionCount: Number(
+      (db.prepare("SELECT COUNT(*) AS count FROM task_history WHERE task_id = ? AND event = 'completed'").get(id) as { count: number }).count,
+    ),
     postponeCount: Number(row.postpone_count),
     manualOrder: row.manual_order === null ? null : Number(row.manual_order),
   };
 }
 
 function priorityScore(task: Task, now: number): number {
-  const score = { low: 0, normal: 12, high: 26, critical: 42 }[task.priority];
-  const overdueHours = task.deadlineAt ? Math.max(0, (now - Date.parse(task.deadlineAt)) / 3_600_000) : 0;
-  const untilDeadlineHours = task.deadlineAt ? (Date.parse(task.deadlineAt) - now) / 3_600_000 : Infinity;
+  const urgencyScore = { low: 0, normal: 40, high: 80, critical: 120 }[task.priority];
+  let deadlineScore = 0;
+  if (task.deadlineAt) {
+    const untilDeadlineHours = (Date.parse(task.deadlineAt) - now) / 3_600_000;
+    if (untilDeadlineHours < 0) {
+      deadlineScore = 90 + Math.min(80, Math.abs(untilDeadlineHours) * 2);
+    } else if (untilDeadlineHours <= 24) {
+      deadlineScore = 55 + (24 - untilDeadlineHours);
+    } else if (untilDeadlineHours <= 168) {
+      deadlineScore = 25 + ((168 - untilDeadlineHours) / 144) * 30;
+    } else {
+      deadlineScore = Math.max(4, 25 - (untilDeadlineHours - 168) / 72);
+    }
+  }
   const untilScheduledHours = task.scheduledAt ? (Date.parse(task.scheduledAt) - now) / 3_600_000 : Infinity;
-  return score + Math.min(60, overdueHours * 2.5) +
-    (untilDeadlineHours >= 0 ? Math.max(0, 40 - untilDeadlineHours) : 35) +
-    (untilScheduledHours < 24 && untilScheduledHours > -2 ? 18 : 0) +
-    (task.status === "in_progress" ? 16 : 0) +
-    Math.min(18, task.postponeCount * 4) +
-    Math.min(15, task.durationMins / 30);
+  return urgencyScore + deadlineScore +
+    (untilScheduledHours < 24 && untilScheduledHours > -2 ? 10 : 0) +
+    (task.status === "in_progress" ? 12 : 0) +
+    Math.min(8, task.postponeCount * 2);
 }
 
 export function listTasks(): Task[] {
@@ -227,6 +422,11 @@ function validateInput(input: TaskInput): TaskInput {
   if (!title || title.length > 200) throw new Error("Task title must be between 1 and 200 characters.");
   if (input.description && input.description.length > 5000) throw new Error("Description is too long.");
   if (input.category && input.category.length > 80) throw new Error("Category is too long.");
+  if (input.project && input.project.length > 80) throw new Error("Project name is too long.");
+  if (input.tags?.some(tag => typeof tag !== "string" || tag.length > 40)) throw new Error("Tags must be 40 characters or fewer.");
+  if (input.subtasks?.some(item => !item.title.trim() || item.title.length > 200)) {
+    throw new Error("Subtask titles must be between 1 and 200 characters.");
+  }
   if (input.priority && !["low", "normal", "high", "critical"].includes(input.priority)) {
     throw new Error("Invalid task priority.");
   }
@@ -254,16 +454,21 @@ export function createTask(input: TaskInput): Task {
     const id = randomUUID();
     const now = new Date().toISOString();
     db.prepare(`
-      INSERT INTO tasks (id, title, description, priority, deadline_at, scheduled_at, duration_mins, category, recurrence, recurrence_interval_days, reminder_at, created_at)
-      VALUES (@id, @title, @description, @priority, @deadlineAt, @scheduledAt, @durationMins, @category, @recurrence, @recurrenceIntervalDays, @reminderAt, @createdAt)
+      INSERT INTO tasks (id, title, description, priority, deadline_at, scheduled_at, duration_mins, category,
+        project, tags, recurrence, recurrence_interval_days, reminder_at, created_at)
+      VALUES (@id, @title, @description, @priority, @deadlineAt, @scheduledAt, @durationMins, @category,
+        @project, @tags, @recurrence, @recurrenceIntervalDays, @reminderAt, @createdAt)
     `).run({
       id, title: clean.title, description: clean.description ?? "", priority: clean.priority ?? "normal",
       deadlineAt: clean.deadlineAt ?? null, scheduledAt: clean.scheduledAt ?? null,
       durationMins: clean.durationMins ?? 30, category: clean.category ?? "",
+      project: clean.project ?? "", tags: JSON.stringify(clean.tags ?? []),
       recurrence: clean.recurrence ?? "none",
       recurrenceIntervalDays: clean.recurrenceIntervalDays ?? 1,
       reminderAt: clean.reminderAt ?? null, createdAt: now,
     });
+    replaceSubtasks(id, clean.subtasks ?? []);
+    setTaskDependencies(id, clean.dependencies ?? []);
     db.prepare("INSERT INTO task_history (task_id, event, occurred_at) VALUES (?, 'created', ?)").run(id, now);
     return getTask(id);
   })();
@@ -278,6 +483,7 @@ export function updateTask(id: string, input: TaskInput): Task {
       UPDATE tasks SET title = @title, description = @description, priority = @priority,
         deadline_at = @deadlineAt, scheduled_at = @scheduledAt, duration_mins = @durationMins,
         category = @category, recurrence = @recurrence, recurrence_interval_days = @recurrenceIntervalDays,
+        project = @project, tags = @tags,
         reminder_at = @reminderAt,
         postpone_count = postpone_count + CASE WHEN @scheduledAt IS NOT scheduled_at THEN 1 ELSE 0 END,
         manual_order = NULL
@@ -289,13 +495,36 @@ export function updateTask(id: string, input: TaskInput): Task {
       scheduledAt: updatedSchedule,
       durationMins: clean.durationMins ?? existing.durationMins,
       category: clean.category ?? existing.category,
+      project: clean.project ?? existing.project,
+      tags: JSON.stringify(clean.tags ?? existing.tags),
       recurrence: clean.recurrence ?? existing.recurrence,
       recurrenceIntervalDays: clean.recurrenceIntervalDays ?? existing.recurrenceIntervalDays,
       reminderAt: clean.reminderAt === undefined ? existing.reminderAt : clean.reminderAt,
     });
+    if (clean.subtasks !== undefined) replaceSubtasks(id, clean.subtasks);
+    if (clean.dependencies !== undefined) setTaskDependencies(id, clean.dependencies);
     if (updatedSchedule !== existing.scheduledAt) {
       db.prepare("INSERT INTO task_history (task_id, event, occurred_at) VALUES (?, 'rescheduled', ?)").run(id, new Date().toISOString());
     }
+    return getTask(id);
+  })();
+}
+
+function activeRunElapsedSeconds(task: Task, nowMs: number): number {
+  if (task.status !== "in_progress" || !task.startedAt) return 0;
+  const rawElapsed = Math.max(0, Math.floor((nowMs - Date.parse(task.startedAt)) / 1000));
+  const remainingBudget = Math.max(0, task.durationMins * 60 - task.timerSeconds);
+  return Math.min(remainingBudget, rawElapsed);
+}
+
+export function pauseTaskTimer(id: string): Task {
+  return db.transaction(() => {
+    const existing = getTask(id);
+    if (existing.status !== "in_progress" || !existing.startedAt) return existing;
+    const elapsed = activeRunElapsedSeconds(existing, Date.now());
+    const nextTimerSeconds = existing.timerSeconds + elapsed;
+    db.prepare("UPDATE tasks SET timer_seconds = ?, started_at = NULL WHERE id = ?")
+      .run(nextTimerSeconds, id);
     return getTask(id);
   })();
 }
@@ -305,18 +534,70 @@ export function setTaskStatus(id: string, status: TaskStatus): Task {
   return db.transaction(() => {
     const existing = getTask(id);
     if (status === "completed" && existing.status === "completed") return existing;
-    if (status === "completed" && existing.completedToday) {
-      throw new Error("This task has already been completed today. It will be available again tomorrow.");
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    const elapsed = activeRunElapsedSeconds(existing, nowDate.getTime());
+    let nextTimerSeconds = existing.timerSeconds + elapsed;
+    if (status === "in_progress" && existing.status !== "in_progress" && nextTimerSeconds >= existing.durationMins * 60) {
+      nextTimerSeconds = 0;
     }
-    const now = new Date().toISOString();
     db.prepare(`
       UPDATE tasks SET status = ?, completed_at = ?,
-        started_at = CASE WHEN ? = 'in_progress' THEN COALESCE(started_at, ?) ELSE started_at END,
+        started_at = ?,
+        timer_seconds = ?,
         manual_order = NULL WHERE id = ?
-    `).run(status, status === "completed" ? now : null, status, status === "in_progress" ? now : null, id);
+    `).run(
+      status,
+      status === "completed" ? now : null,
+      status === "in_progress" ? now : null,
+      nextTimerSeconds,
+      id,
+    );
     db.prepare("INSERT INTO task_history (task_id, event, occurred_at) VALUES (?, ?, ?)").run(id, status, now);
+    if (status === "completed" && existing.recurrence !== "none") createNextRecurrence(existing, now);
     return getTask(id);
   })();
+}
+
+function createNextRecurrence(task: Task, completedAt: string): void {
+  const nextDate = new Date(completedAt);
+  if (task.recurrence === "daily") nextDate.setDate(nextDate.getDate() + 1);
+  else if (task.recurrence === "weekly") nextDate.setDate(nextDate.getDate() + 7);
+  else if (task.recurrence === "monthly") nextDate.setMonth(nextDate.getMonth() + 1);
+  else if (task.recurrence === "custom") nextDate.setDate(nextDate.getDate() + task.recurrenceIntervalDays);
+  const days = Math.max(1, Math.round((nextDate.getTime() - Date.parse(completedAt)) / 86_400_000));
+  const advance = (value: string | null) => {
+    if (!value) return null;
+    const date = new Date(value);
+    date.setDate(date.getDate() + days);
+    return date.toISOString();
+  };
+  const next = {
+    id: randomUUID(),
+    title: task.title,
+    description: task.description,
+    priority: task.priority,
+    deadlineAt: advance(task.deadlineAt),
+    scheduledAt: advance(task.scheduledAt),
+    durationMins: task.durationMins,
+    category: task.category,
+    project: task.project,
+    tags: task.tags,
+    recurrence: task.recurrence,
+    recurrenceIntervalDays: task.recurrenceIntervalDays,
+    reminderAt: advance(task.reminderAt),
+    createdAt: completedAt,
+  };
+  db.prepare(`
+    INSERT INTO tasks (id, title, description, priority, deadline_at, scheduled_at, duration_mins,
+      category, project, tags, recurrence, recurrence_interval_days, reminder_at, created_at)
+    VALUES (@id, @title, @description, @priority, @deadlineAt, @scheduledAt, @durationMins,
+      @category, @project, @tags, @recurrence, @recurrenceIntervalDays, @reminderAt, @createdAt)
+  `).run({ ...next, tags: JSON.stringify(next.tags) });
+  replaceSubtasks(next.id, task.subtasks);
+  setTaskDependencies(next.id, task.dependencies);
+  db.prepare("INSERT INTO task_history (task_id, event, occurred_at) VALUES (?, 'created', ?)")
+    .run(next.id, completedAt);
 }
 
 export function reorderTasks(ids: string[]): void {
@@ -325,6 +606,82 @@ export function reorderTasks(ids: string[]): void {
   }
   const update = db.prepare("UPDATE tasks SET manual_order = ? WHERE id = ?");
   db.transaction((taskIds: string[]) => taskIds.forEach((id, index) => update.run(index, id)))(ids);
+}
+
+export function replaceSubtasks(taskId: string, subtasks: SubtaskInput[]): Task["subtasks"] {
+  if (!Array.isArray(subtasks) || subtasks.some(item => !item.title.trim() || item.title.length > 200)) {
+    throw new Error("Subtask titles must be between 1 and 200 characters.");
+  }
+  const rows = subtasks.map((item, index) => ({
+    id: item.id || randomUUID(), title: item.title.trim(), completed: item.completed ? 1 : 0, order: index,
+  }));
+  db.transaction(() => {
+    db.prepare("DELETE FROM subtasks WHERE task_id = ?").run(taskId);
+    const insert = db.prepare("INSERT INTO subtasks (id, task_id, title, completed, manual_order) VALUES (?, ?, ?, ?, ?)");
+    rows.forEach(item => insert.run(item.id, taskId, item.title, item.completed, item.order));
+  })();
+  return rows.map(({ id, title, completed }) => ({ id, title, completed: Boolean(completed) }));
+}
+
+export function setTaskDependencies(taskId: string, dependencies: string[]): void {
+  if (!Array.isArray(dependencies) || dependencies.some(id => typeof id !== "string" || id === taskId)) {
+    throw new Error("Task dependencies are invalid.");
+  }
+  db.transaction(() => {
+    db.prepare("DELETE FROM task_dependencies WHERE task_id = ?").run(taskId);
+    const insert = db.prepare("INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_id) VALUES (?, ?)");
+    dependencies.forEach(id => insert.run(taskId, id));
+  })();
+}
+
+export function recordFocusSession(taskId: string | null, durationSeconds: number, completed: boolean): FocusSession {
+  if (!Number.isInteger(durationSeconds) || durationSeconds < 0) throw new Error("Focus duration is invalid.");
+  const endedAt = new Date();
+  const session: FocusSession = {
+    id: randomUUID(),
+    taskId,
+    startedAt: new Date(endedAt.getTime() - durationSeconds * 1000).toISOString(),
+    endedAt: endedAt.toISOString(),
+    durationSeconds,
+    completed,
+  };
+  db.prepare(`
+    INSERT INTO focus_sessions (id, task_id, started_at, ended_at, duration_seconds, completed)
+    VALUES (@id, @taskId, @startedAt, @endedAt, @durationSeconds, @completed)
+  `).run({ ...session, completed: completed ? 1 : 0 });
+  return session;
+}
+
+export function listFocusSessions(): FocusSession[] {
+  return (db.prepare("SELECT * FROM focus_sessions ORDER BY started_at DESC").all() as Record<string, unknown>[])
+    .map(row => ({
+      id: String(row.id),
+      taskId: row.task_id === null ? null : String(row.task_id),
+      startedAt: String(row.started_at),
+      endedAt: String(row.ended_at),
+      durationSeconds: Number(row.duration_seconds),
+      completed: Boolean(row.completed),
+    }));
+}
+
+export function getTaskActivity(): TaskActivity[] {
+  return (db.prepare(`
+    SELECT history.task_id, tasks.title, tasks.category, tasks.priority, tasks.scheduled_at,
+      tasks.deadline_at, history.event, history.occurred_at
+    FROM task_history AS history
+    JOIN tasks ON tasks.id = history.task_id
+    WHERE history.event IN ('created', 'completed')
+    ORDER BY history.occurred_at DESC
+  `).all() as Record<string, unknown>[]).map(row => ({
+    taskId: String(row.task_id),
+    title: String(row.title),
+    category: String(row.category ?? ""),
+    priority: row.priority as Priority,
+    scheduledAt: row.scheduled_at as string | null,
+    deadlineAt: row.deadline_at as string | null,
+    event: row.event as TaskActivity["event"],
+    occurredAt: String(row.occurred_at),
+  }));
 }
 
 export function exportTaskData(): Task[] {
@@ -359,13 +716,17 @@ export function importTaskData(value: unknown): number {
       startedAt: validDate(task.startedAt, null),
       postponeCount: Number.isInteger(task.postponeCount) && (task.postponeCount ?? 0) >= 0 ? task.postponeCount! : 0,
       manualOrder: Number.isInteger(task.manualOrder) ? task.manualOrder : null,
+      subtasks: task.subtasks ?? [],
+      dependencies: task.dependencies ?? [],
     };
   });
   const insert = db.prepare(`
     INSERT INTO tasks (id, title, description, priority, deadline_at, scheduled_at, duration_mins,
-      category, recurrence, recurrence_interval_days, status, reminder_at, created_at, completed_at, started_at, postpone_count, manual_order)
+      category, project, tags, recurrence, recurrence_interval_days, status, reminder_at, created_at,
+      completed_at, started_at, postpone_count, manual_order)
     VALUES (@id, @title, @description, @priority, @deadlineAt, @scheduledAt, @durationMins,
-      @category, @recurrence, @recurrenceIntervalDays, @status, @reminderAt, @createdAt, @completedAt, @startedAt, @postponeCount, @manualOrder)
+      @category, @project, @tags, @recurrence, @recurrenceIntervalDays, @status, @reminderAt,
+      @createdAt, @completedAt, @startedAt, @postponeCount, @manualOrder)
   `);
   const history = db.prepare("INSERT INTO task_history (task_id, event, occurred_at) VALUES (?, ?, ?)");
   const insertAll = db.transaction((items: typeof clean) => {
@@ -377,13 +738,16 @@ export function importTaskData(value: unknown): number {
         priority: item.input.priority ?? "normal", deadlineAt: item.input.deadlineAt ?? null,
         scheduledAt: item.input.scheduledAt ?? null, durationMins: item.input.durationMins ?? 30,
         category: item.input.category ?? "", recurrence: item.input.recurrence ?? "none",
+        project: item.input.project ?? "", tags: JSON.stringify(item.input.tags ?? []),
         recurrenceIntervalDays: item.input.recurrenceIntervalDays ?? 1,
         status: item.status, reminderAt: item.input.reminderAt ?? null, createdAt: item.createdAt,
         completedAt: item.completedAt, startedAt: item.startedAt, postponeCount: item.postponeCount,
-        manualOrder: item.manualOrder,
+        manualOrder: item.manualOrder ?? null,
       });
       history.run(id, "imported", now);
       if (item.status === "completed" && item.completedAt) history.run(id, "completed", item.completedAt);
+      replaceSubtasks(id, item.subtasks);
+      setTaskDependencies(id, item.dependencies);
     }
   });
   insertAll(clean);
@@ -395,8 +759,9 @@ export async function createDatabaseBackup(path: string): Promise<void> {
 }
 
 export function restoreDatabaseBackup(path: string): void {
+  if (!sqlJs) throw new Error("SQLite is not initialized.");
   if (path === databasePath) throw new Error("Choose a backup file instead of the active database.");
-  const backup = new Database(path, { readonly: true, fileMustExist: true });
+  const backup = new SqlDatabase(new sqlJs.Database(readFileSync(path)), path, false);
   try {
     const integrity = backup.pragma("integrity_check") as { integrity_check: string }[];
     if (integrity[0]?.integrity_check !== "ok") throw new Error("The selected backup is damaged.");
@@ -404,7 +769,6 @@ export function restoreDatabaseBackup(path: string): void {
   } finally {
     backup.close();
   }
-  db.pragma("wal_checkpoint(TRUNCATE)");
   db.close();
   try {
     copyFileSync(path, databasePath);
@@ -489,10 +853,10 @@ export function getStats(): TaskStats {
     UNION SELECT id FROM tasks WHERE completed_at >= ?
   `).all(new Date(startOfWeek).toISOString(), new Date(startOfWeek).toISOString()) as { id: string }[]).map(row => row.id)).size;
   const active = tasks.filter(task => task.status !== "completed");
-  const completionDurations = tasks
-    .filter(task => task.startedAt && task.completedAt)
-    .map(task => (Date.parse(task.completedAt!) - Date.parse(task.startedAt!)) / 60_000)
-    .filter(duration => duration >= 0);
+  const nowMs = Date.now();
+  const timerDurationsMins = tasks
+    .map(task => (task.timerSeconds + activeRunElapsedSeconds(task, nowMs)) / 60)
+    .filter(minutes => minutes > 0);
   return {
     total: tasks.length,
     completed: completedTaskIds.size,
@@ -501,8 +865,8 @@ export function getStats(): TaskStats {
     completedToday,
     completedThisWeek,
     completionRate: tasks.length ? Math.round(completedTaskIds.size / tasks.length * 100) : 0,
-    averageCompletionMins: completionDurations.length
-      ? Math.round(completionDurations.reduce((sum, duration) => sum + duration, 0) / completionDurations.length)
+    averageCompletionMins: timerDurationsMins.length
+      ? Math.round(timerDurationsMins.reduce((sum, duration) => sum + duration, 0) / timerDurationsMins.length)
       : null,
   };
 }

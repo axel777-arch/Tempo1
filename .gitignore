@@ -2,7 +2,13 @@ node_modules/
 dist/
 dist-electron/
 release/
+desktop/TempoDesktop/bin/
+desktop/TempoDesktop/obj/
+desktop/TempoTests/bin/
+desktop/TempoTests/obj/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
 .env
+.env.local
+.env.*.local
