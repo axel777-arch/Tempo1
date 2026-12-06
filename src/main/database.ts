@@ -1,7 +1,7 @@
 import { app } from "electron";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import initSqlJs from "sql.js";
 import type {
   AppSettings, FocusSession, Priority, Recurrence, SubtaskInput, Task, TaskActivity,
@@ -41,6 +41,81 @@ const defaults: AppSettings = {
   quietStartHour: 22,
   quietEndHour: 7,
 };
+
+const sleepWaitBuffer = typeof SharedArrayBuffer !== "undefined" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSync(ms: number): void {
+  if (sleepWaitBuffer) {
+    try {
+      Atomics.wait(sleepWaitBuffer, 0, 0, ms);
+      return;
+    } catch {
+      // Fallback to short spin below.
+    }
+  }
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    // Brief synchronous wait.
+  }
+}
+
+function isWindowsLockError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EPERM" || code === "EBUSY" || code === "EACCES";
+}
+
+function writeFileAtomicallyOrInPlace(targetPath: string, bytes: Uint8Array): void {
+  mkdirSync(dirname(targetPath), { recursive: true });
+  const temporaryPath = `${targetPath}.${process.pid}.tmp`;
+  writeFileSync(temporaryPath, bytes);
+
+  // Remove stale fixed-name .tmp from older versions if unlocked.
+  try {
+    const legacyTmp = `${targetPath}.tmp`;
+    if (existsSync(legacyTmp)) unlinkSync(legacyTmp);
+  } catch {
+    // Ignore stale temp cleanup issues.
+  }
+
+  let lastError: unknown = null;
+  try {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        renameSync(temporaryPath, targetPath);
+        return;
+      } catch (error) {
+        lastError = error;
+        if (!isWindowsLockError(error)) break;
+        try {
+          if (existsSync(targetPath)) chmodSync(targetPath, 0o666);
+        } catch {
+          // Ignore attribute reset failures.
+        }
+        if (attempt < 5) sleepSync(15 * (attempt + 1));
+      }
+    }
+
+    // Fallback when Windows Defender / indexer blocks MoveFileEx rename onto targetPath:
+    // overwrite targetPath in-place with retries.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        writeFileSync(targetPath, bytes);
+        return;
+      } catch (error) {
+        lastError = error;
+        if (!isWindowsLockError(error)) break;
+        if (attempt < 3) sleepSync(20 * (attempt + 1));
+      }
+    }
+    throw lastError;
+  } finally {
+    try {
+      if (existsSync(temporaryPath)) unlinkSync(temporaryPath);
+    } catch {
+      // Best-effort cleanup of temp file.
+    }
+  }
+}
 
 class SqlStatement {
   constructor(
@@ -151,9 +226,7 @@ class SqlDatabase {
   }
 
   private persist(): void {
-    const temporaryPath = `${this.path}.tmp`;
-    writeFileSync(temporaryPath, this.connection.export());
-    renameSync(temporaryPath, this.path);
+    writeFileAtomicallyOrInPlace(this.path, this.connection.export());
   }
 }
 
@@ -771,10 +844,14 @@ export function restoreDatabaseBackup(path: string): void {
   }
   db.close();
   try {
-    copyFileSync(path, databasePath);
+    writeFileAtomicallyOrInPlace(databasePath, readFileSync(path));
   } catch (error) {
-    initializeDatabase();
-    throw error;
+    try {
+      copyFileSync(path, databasePath);
+    } catch {
+      initializeDatabase();
+      throw error;
+    }
   }
   initializeDatabase();
 }
