@@ -84,6 +84,7 @@ export interface FocusSession {
 
 export interface AppSettings {
   profileName: string;
+  profileAvatar: string;
   sidebarPinned: boolean;
   appearanceMode: "light" | "dark";
   appearancePalette: "neutral" | "forest" | "ocean" | "lavender" | "sand" |

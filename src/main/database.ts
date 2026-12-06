@@ -17,6 +17,7 @@ type SqlParameters = SqlValue | Record<string, SqlValue>;
 
 const defaults: AppSettings = {
   profileName: "",
+  profileAvatar: "",
   sidebarPinned: false,
   appearanceMode: "dark",
   appearancePalette: "midnight",

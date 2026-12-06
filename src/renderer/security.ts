@@ -16,6 +16,7 @@ const CREDENTIAL_LOCKOUT_KEY = "tempo.auth.credLockout.v1";
 const ADMIN_PASSCODE_HASH_KEY = "tempo.admin.passcodeHash.v2";
 const ADMIN_ATTEMPTS_KEY = "tempo.admin.attempts.v1";
 const ADMIN_LOCKOUT_KEY = "tempo.admin.lockout.v1";
+const ADMIN_DYNAMIC_ALLOWLIST_KEY = "tempo.admin.dynamicAllowlist.v1";
 
 interface VerifiedEmailSessionRecord {
   userId: string;
@@ -25,8 +26,12 @@ interface VerifiedEmailSessionRecord {
 }
 
 export interface StoredCredentialRecord {
+  userId?: string;
+  email?: string;
   username: string;
   passwordHash: string;
+  avatarUrl?: string;
+  createdAt?: string;
   updatedAt: string;
 }
 
@@ -72,19 +77,55 @@ export function saveLocalUserCredentials(email: string, record: StoredCredential
   const normalized = normalizeEmail(email);
   if (!normalized) return;
   const map = readStorageJson<Record<string, StoredCredentialRecord>>(USER_CREDENTIALS_KEY, {});
-  map[normalized] = record;
+  const prev = map[normalized];
+  map[normalized] = {
+    ...prev,
+    ...record,
+    email: normalized,
+  };
   writeStorageJson(USER_CREDENTIALS_KEY, map);
+}
+
+export function findLocalCredentialsByIdentifier(
+  identifier: string,
+): { email: string; record: StoredCredentialRecord } | null {
+  const clean = identifier.trim().toLowerCase();
+  if (!clean) return null;
+  const map = readStorageJson<Record<string, StoredCredentialRecord>>(USER_CREDENTIALS_KEY, {});
+  if (map[clean]) {
+    return { email: clean, record: map[clean] };
+  }
+  for (const [email, record] of Object.entries(map)) {
+    if (record.username?.trim().toLowerCase() === clean) {
+      return { email, record };
+    }
+  }
+  return null;
+}
+
+export function isLocalUsernameTaken(username: string, excludeEmail?: string | null): boolean {
+  const clean = username.trim().toLowerCase();
+  if (!clean) return false;
+  const excluded = normalizeEmail(excludeEmail);
+  const map = readStorageJson<Record<string, StoredCredentialRecord>>(USER_CREDENTIALS_KEY, {});
+  for (const [email, record] of Object.entries(map)) {
+    if (excluded && normalizeEmail(email) === excluded) continue;
+    if (record.username?.trim().toLowerCase() === clean) return true;
+  }
+  return false;
 }
 
 export async function verifyUserCredentials(
   user: User,
-  usernameInput: string,
+  identifierInput: string,
   passwordInput: string,
 ): Promise<boolean> {
   const stored = getStoredUserCredentials(user);
   if (!stored || !user.email) return false;
-  const cleanUsername = usernameInput.trim().toLowerCase();
-  if (!cleanUsername || cleanUsername !== stored.username.trim().toLowerCase()) {
+  const cleanIdentifier = identifierInput.trim().toLowerCase();
+  const matchesUsername = cleanIdentifier === stored.username.trim().toLowerCase();
+  const matchesEmail = cleanIdentifier === normalizeEmail(user.email);
+  if (!cleanIdentifier || (!matchesUsername && !matchesEmail)) {
     return false;
   }
   const candidateHash = await hashUserPassword(user.email, passwordInput);
@@ -197,9 +238,51 @@ export function normalizeEmail(email?: string | null): string {
   return (email ?? "").trim().toLowerCase();
 }
 
-export function isAllowlistedAdminEmail(email?: string | null): boolean {
+export function isCoreAdminEmail(email?: string | null): boolean {
   const normalized = normalizeEmail(email);
   return (ADMIN_ALLOWED_EMAILS as readonly string[]).includes(normalized);
+}
+
+export function getDynamicAdminEmails(): string[] {
+  const raw = readStorageJson<string[]>(ADMIN_DYNAMIC_ALLOWLIST_KEY, []);
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .map(item => normalizeEmail(item))
+        .filter(item => item && !isCoreAdminEmail(item)),
+    ),
+  );
+}
+
+export function setDynamicAdminEmails(emails: string[]): string[] {
+  const cleaned = Array.from(
+    new Set(
+      emails
+        .map(item => normalizeEmail(item))
+        .filter(item => item && !isCoreAdminEmail(item)),
+    ),
+  );
+  writeStorageJson(ADMIN_DYNAMIC_ALLOWLIST_KEY, cleaned);
+  return cleaned;
+}
+
+export function addDynamicAdminEmail(email: string): string[] {
+  const normalized = normalizeEmail(email);
+  if (!normalized || isCoreAdminEmail(normalized)) return getDynamicAdminEmails();
+  return setDynamicAdminEmails([...getDynamicAdminEmails(), normalized]);
+}
+
+export function removeDynamicAdminEmail(email: string): string[] {
+  const normalized = normalizeEmail(email);
+  return setDynamicAdminEmails(getDynamicAdminEmails().filter(item => item !== normalized));
+}
+
+export function isAllowlistedAdminEmail(email?: string | null): boolean {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return false;
+  if (isCoreAdminEmail(normalized)) return true;
+  return getDynamicAdminEmails().includes(normalized);
 }
 
 export function isValidSixDigitCode(code: string): boolean {

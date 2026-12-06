@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { User } from "@supabase/supabase-js";
 import { Eye, EyeOff, KeyRound, Lock, MailCheck, RefreshCw, ShieldAlert, UserCheck, X } from "lucide-react";
+import { checkUsernameAvailability } from "./profileDb";
 import {
   formatLockoutRemaining,
   getCredentialFailedAttempts,
@@ -15,6 +16,7 @@ import {
 export function AuthSecurityModal({
   user,
   emailVerified,
+  defaultUsername = "",
   otpSending,
   otpCooldownSecs,
   otpSent,
@@ -28,6 +30,7 @@ export function AuthSecurityModal({
 }: {
   user: User;
   emailVerified: boolean;
+  defaultUsername?: string;
   otpSending: boolean;
   otpCooldownSecs: number;
   otpSent: boolean;
@@ -43,7 +46,9 @@ export function AuthSecurityModal({
   const email = user.email ?? "";
   const lockoutUntil = getCredentialLockoutUntil(email);
   const [otpCode, setOtpCode] = useState("");
-  const [username, setUsername] = useState("");
+  const [username, setUsername] = useState(() =>
+    !existingCredentials ? defaultUsername.trim().replace(/\s+/g, ".").slice(0, 32) : "",
+  );
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -102,6 +107,11 @@ export function AuthSecurityModal({
       }
       setSubmitting(true);
       try {
+        const availability = await checkUsernameAvailability(cleanUser, user.id, user.email);
+        if (!availability.available) {
+          setLocalError(availability.reason || "That username is already taken.");
+          return;
+        }
         await onCreateCredentials(cleanUser, password);
       } catch (error) {
         setLocalError(error instanceof Error ? error.message : "Could not save account credentials.");
@@ -258,15 +268,15 @@ export function AuthSecurityModal({
             </div>
 
             <label className="form-field">
-              <span>Username</span>
+              <span>{existingCredentials ? "Username or email" : "Username (unique across TEMPO)"}</span>
               <input
                 ref={usernameInputRef}
                 type="text"
                 autoComplete="username"
-                maxLength={32}
+                maxLength={64}
                 value={username}
                 onChange={event => setUsername(event.target.value)}
-                placeholder={existingCredentials ? "Enter your username" : "e.g. ezra.tempo"}
+                placeholder={existingCredentials ? "Enter your username or email" : "e.g. ezra.tempo"}
                 required
               />
             </label>

@@ -2,8 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import type { User } from "@supabase/supabase-js";
 import {
-  Activity, ArrowDown, ArrowRight, ArrowUp, Bell, CalendarDays, Check, CheckCheck,
-  ChevronDown, ChevronLeft, ChevronRight, Circle, Clock3, Command, ListTodo,
+  Activity, ArrowDown, ArrowRight, ArrowUp, Bell, CalendarDays, Camera, Check, CheckCheck,
+  ChevronDown, ChevronLeft, ChevronRight, Circle, Clock3, Command, Eye, EyeOff, FolderKanban, ListTodo,
   MoreHorizontal, Palette, Pause, Pencil, Pin, Play, Plus, Search, Settings2,
   Shield, ShieldCheck, Square, Target, Trash2, TrendingUp, UserRound, X,
 } from "lucide-react";
@@ -17,6 +17,17 @@ import { authRedirectUri, isSupabaseConfigured, supabase } from "./auth";
 import { GlassDateTimePicker, GlassSelect } from "./GlassPickers";
 import { PrivacyPolicyPage } from "./PrivacyPolicyPage";
 import {
+  checkUsernameAvailability,
+  fetchMyPostgresProfile,
+  loadPasswordProfileSession,
+  loginWithEmailOrUsername,
+  refreshAdminAllowlistFromPostgres,
+  savePasswordProfileSession,
+  sendAppHeartbeat,
+  syncProfileToPostgres,
+  uploadOrEncodeAvatar,
+} from "./profileDb";
+import {
   clearCredentialFailedAttempts,
   clearSessionCredentialsVerified,
   clearSessionEmailOtpVerified,
@@ -28,6 +39,7 @@ import {
   isAllowlistedAdminEmail,
   isSessionCredentialsVerified,
   isSessionEmailOtpVerified,
+  isValidUsername,
   markSessionCredentialsVerified,
   markSessionEmailOtpVerified,
   recordFailedCredentialAttempt,
@@ -36,7 +48,8 @@ import {
 } from "./security";
 import { isDesktopRuntime } from "./webBridge";
 
-type Page = "dashboard" | "calendar" | "tasks" | "focus" | "analysis" | "profile" | "admin" | "privacy" | "settings";
+type Page = "dashboard" | "calendar" | "tasks" | "projects" | "focus" | "profile" | "admin" | "privacy";
+type ProfileTab = "account" | "statistics" | "settings";
 type CalendarView = "month" | "week" | "day";
 type AnalysisPeriod = 7 | 30 | 90;
 
@@ -46,7 +59,7 @@ const emptyStats: TaskStats = {
   completedToday: 0, completedThisWeek: 0, completionRate: 0, averageCompletionMins: null,
 };
 const emptySettings: AppSettings = {
-  profileName: "", sidebarPinned: false, appearanceMode: "dark", appearancePalette: "midnight",
+  profileName: "", profileAvatar: "", sidebarPinned: false, appearanceMode: "dark", appearancePalette: "midnight",
   launchOnStartup: true, startMinimized: false, minimizeToTray: true, hourlyReminders: true,
   interfaceScale: 1.1,
   focusDurationMins: 25,
@@ -111,6 +124,9 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [modalTask, setModalTask] = useState<Task | null | undefined>(undefined);
   const [draftScheduledAt, setDraftScheduledAt] = useState<string | null>(null);
+  const [draftProject, setDraftProject] = useState("");
+  const [profileTab, setProfileTab] = useState<ProfileTab>("account");
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [quickTitle, setQuickTitle] = useState("");
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
@@ -132,6 +148,7 @@ export default function App() {
   const [circleMenuOpen, setCircleMenuOpen] = useState(false);
   const [scrolledPast, setScrolledPast] = useState(false);
   const [announcement, setAnnouncement] = useState(() => loadAdminAnnouncement());
+  const [allowlistRevision, setAllowlistRevision] = useState(0);
   const [confirmPrompt, setConfirmPrompt] = useState<{
     title: string;
     message: string;
@@ -144,10 +161,26 @@ export default function App() {
   const isAccountFullyVerified = Boolean(accountUser && emailOtpVerified && credentialsVerified);
   const verifiedAccountUser = isAccountFullyVerified ? accountUser : null;
   const canSeeAdmin = Boolean(
-    verifiedAccountUser &&
+    allowlistRevision >= 0 &&
+      verifiedAccountUser &&
       isAllowlistedAdminEmail(verifiedAccountUser.email) &&
       !(adminLockoutUntil > Date.now()),
   );
+
+  useEffect(() => {
+    void refreshAdminAllowlistFromPostgres().then(list => {
+      if (list.length) setAllowlistRevision(n => n + 1);
+    });
+  }, [verifiedAccountUser?.email]);
+
+  useEffect(() => {
+    if (isPopup || isTimerOverlay) return;
+    void sendAppHeartbeat(
+      isDesktopRuntime ? "electron" : "web",
+      verifiedAccountUser?.email,
+      settings.profileName,
+    );
+  }, [isPopup, isTimerOverlay, verifiedAccountUser?.email, settings.profileName]);
 
   useEffect(() => {
     syncCurrentUserToDirectory(settings.profileName, verifiedAccountUser);
@@ -314,7 +347,19 @@ export default function App() {
       .then(() => client.auth.getSession())
       .then(({ data, error }) => {
         if (error) throw error;
-        applySessionUser(data.session?.user ?? null);
+        if (data.session?.user) {
+          applySessionUser(data.session.user);
+        } else {
+          const passwordUser = loadPasswordProfileSession();
+          if (passwordUser && getCredentialLockoutUntil(passwordUser.email) === 0) {
+            setAccountUser(passwordUser);
+            setEmailOtpVerified(true);
+            setCredentialsVerified(true);
+            setAdminLockoutUntil(getAdminLockoutUntil(passwordUser.email));
+          } else {
+            applySessionUser(null);
+          }
+        }
       })
       .catch(showAuthError);
     void processPendingCallback().catch(showAuthError);
@@ -323,6 +368,17 @@ export default function App() {
       unsubscribe();
       subscription.unsubscribe();
     };
+  }, []);
+
+  useEffect(() => {
+    if (isSupabaseConfigured) return;
+    const passwordUser = loadPasswordProfileSession();
+    if (passwordUser && getCredentialLockoutUntil(passwordUser.email) === 0) {
+      setAccountUser(passwordUser);
+      setEmailOtpVerified(true);
+      setCredentialsVerified(true);
+      setAdminLockoutUntil(getAdminLockoutUntil(passwordUser.email));
+    }
   }, []);
   useEffect(() => {
     document.documentElement.dataset.themeMode = settings.appearanceMode;
@@ -440,17 +496,29 @@ export default function App() {
       if ((event.ctrlKey || event.metaKey) && !event.shiftKey && ["1", "2", "3", "4", "5", "6", "7", "8"].includes(event.key)) {
         if (event.key === "7" && !canSeeAdmin) return;
         event.preventDefault();
+        if (event.key === "8") {
+          setProfileTab("settings");
+          setPage("profile");
+          return;
+        }
+        if (event.key === "6") {
+          setProfileTab("account");
+          setPage("profile");
+          return;
+        }
         const shortcutPages: Record<string, Page> = {
           "1": "dashboard",
           "2": "calendar",
           "3": "tasks",
-          "4": "focus",
-          "5": "analysis",
-          "6": "profile",
+          "4": "projects",
+          "5": "focus",
           "7": "admin",
-          "8": "settings",
         };
-        setPage(shortcutPages[event.key]);
+        const next = shortcutPages[event.key];
+        if (next) {
+          if (next === "projects") setSelectedProject(null);
+          setPage(next);
+        }
       }
       if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "n") {
         event.preventDefault();
@@ -491,6 +559,7 @@ export default function App() {
       else await window.tempo.createTask(input);
       setModalTask(undefined);
       setDraftScheduledAt(null);
+      setDraftProject("");
       setNotice(task ? "Changes saved." : "Task added to your list.");
       await refresh();
     } catch (error) { setNotice(error instanceof Error ? error.message : "Could not save task."); }
@@ -564,6 +633,7 @@ export default function App() {
   const signInWithGoogle = async () => {
     if (!supabase) return;
     setAuthError("");
+    savePasswordProfileSession(null);
     clearSessionEmailOtpVerified();
     clearSessionCredentialsVerified();
     setEmailOtpVerified(false);
@@ -614,11 +684,12 @@ export default function App() {
   };
 
   const signOut = async () => {
-    if (!supabase) return;
     setAuthBusy(true);
     try {
+      savePasswordProfileSession(null);
       clearSessionEmailOtpVerified();
       clearSessionCredentialsVerified();
+      setAccountUser(null);
       setEmailOtpVerified(false);
       setCredentialsVerified(false);
       setAdminUnlocked(false);
@@ -629,8 +700,10 @@ export default function App() {
       } catch {
         // Ignore storage errors.
       }
-      const { error } = await supabase.auth.signOut();
-      if (error) throw error;
+      if (supabase) {
+        const { error } = await supabase.auth.signOut();
+        if (error) throw error;
+      }
       setNotice("Signed out. Your local tasks are unchanged.");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Unable to sign out.");
@@ -704,20 +777,37 @@ export default function App() {
   const createAccountCredentials = async (username: string, password: string) => {
     if (!supabase || !accountUser?.email) throw new Error("No verified Google session.");
     const cleanUser = username.trim();
+    const availability = await checkUsernameAvailability(cleanUser, accountUser.id, accountUser.email);
+    if (!availability.available) {
+      throw new Error(availability.reason || "That username is already taken.");
+    }
     const passwordHash = await hashUserPassword(accountUser.email, password);
     const updatedAt = new Date().toISOString();
+    const avatarUrl = settings.profileAvatar || (accountUser.user_metadata?.avatar_url as string | undefined) || "";
     const { data, error } = await supabase.auth.updateUser({
       data: {
         tempo_username: cleanUser,
         tempo_password_hash: passwordHash,
         tempo_credentials_updated_at: updatedAt,
+        avatar_url: avatarUrl,
       },
     });
     if (error) throw error;
     const updatedUser = data.user ?? accountUser;
+    await syncProfileToPostgres({
+      user: updatedUser,
+      username: cleanUser,
+      fullName: cleanUser,
+      avatarUrl,
+      passwordHash,
+    });
     saveLocalUserCredentials(accountUser.email, {
+      userId: updatedUser.id,
+      email: accountUser.email,
       username: cleanUser,
       passwordHash,
+      avatarUrl,
+      createdAt: updatedUser.created_at,
       updatedAt,
     });
     markSessionEmailOtpVerified(updatedUser);
@@ -726,9 +816,9 @@ export default function App() {
     setEmailOtpVerified(true);
     setCredentialsVerified(true);
     setAuthError("");
-    if (!settings.profileName.trim()) {
-      void updateSettings({ profileName: cleanUser });
-    }
+    const patch: Partial<AppSettings> = { profileName: cleanUser };
+    if (avatarUrl && !settings.profileAvatar) patch.profileAvatar = avatarUrl;
+    void updateSettings(patch);
     setNotice(`Account secured as @${cleanUser}.`);
   };
 
@@ -741,6 +831,19 @@ export default function App() {
       setCredentialsVerified(true);
       setAuthError("");
       setAdminLockoutUntil(getAdminLockoutUntil(accountUser.email));
+      const pgProfile = await fetchMyPostgresProfile(accountUser);
+      const linkedUsername =
+        pgProfile?.username ||
+        (typeof accountUser.user_metadata?.tempo_username === "string"
+          ? accountUser.user_metadata.tempo_username.trim()
+          : "");
+      const linkedAvatar =
+        pgProfile?.avatar_url ||
+        (typeof accountUser.user_metadata?.avatar_url === "string" ? accountUser.user_metadata.avatar_url : "");
+      const patch: Partial<AppSettings> = {};
+      if (linkedUsername && linkedUsername !== settings.profileName) patch.profileName = linkedUsername;
+      if (linkedAvatar && linkedAvatar !== settings.profileAvatar) patch.profileAvatar = linkedAvatar;
+      if (Object.keys(patch).length) void updateSettings(patch);
       setNotice("Google account and credentials verified.");
       return;
     }
@@ -753,8 +856,136 @@ export default function App() {
       return;
     }
     throw new Error(
-      `Incorrect username or password. ${result.attemptsRemaining} attempt${result.attemptsRemaining === 1 ? "" : "s"} remaining before 24-hour lockout.`,
+      `Incorrect username/email or password. ${result.attemptsRemaining} attempt${result.attemptsRemaining === 1 ? "" : "s"} remaining before 24-hour lockout.`,
     );
+  };
+
+  const signInWithIdentifier = async (identifier: string, password: string) => {
+    setAuthError("");
+    setAuthBusy(true);
+    try {
+      const { user, profile } = await loginWithEmailOrUsername(identifier, password);
+      markSessionEmailOtpVerified(user);
+      markSessionCredentialsVerified(user);
+      setAccountUser(user);
+      setEmailOtpVerified(true);
+      setCredentialsVerified(true);
+      setAdminUnlocked(false);
+      setAdminLockoutUntil(getAdminLockoutUntil(user.email));
+      const patch: Partial<AppSettings> = {};
+      if (profile.username) patch.profileName = profile.username;
+      if (profile.avatar_url) patch.profileAvatar = profile.avatar_url;
+      if (Object.keys(patch).length) void updateSettings(patch);
+      setNotice(`Signed in as @${profile.username || profile.email}.`);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Could not sign in.";
+      setAuthError(msg);
+      throw error;
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const updateProfileIdentity = async (nextName: string): Promise<boolean> => {
+    const clean = nextName.trim();
+    if (!clean) {
+      setNotice("Username cannot be empty.");
+      return false;
+    }
+    if (verifiedAccountUser?.email) {
+      if (!isValidUsername(clean)) {
+        setNotice("Username must be 3-32 characters (letters, numbers, ., _, or -).");
+        return false;
+      }
+      const check = await checkUsernameAvailability(clean, verifiedAccountUser.id, verifiedAccountUser.email);
+      if (!check.available) {
+        setNotice(check.reason || "That username is already taken.");
+        return false;
+      }
+      try {
+        if (supabase) {
+          const { data: sessionData } = await supabase.auth.getSession();
+          if (sessionData.session) {
+            const { data } = await supabase.auth.updateUser({
+              data: { tempo_username: clean, full_name: clean },
+            });
+            if (data.user) setAccountUser(data.user);
+          }
+        }
+        await syncProfileToPostgres({
+          user: verifiedAccountUser,
+          username: clean,
+          fullName: clean,
+          avatarUrl: settings.profileAvatar,
+        });
+        const existingCreds = getStoredUserCredentials(verifiedAccountUser);
+        if (existingCreds) {
+          saveLocalUserCredentials(verifiedAccountUser.email, {
+            ...existingCreds,
+            username: clean,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        if (loadPasswordProfileSession()) {
+          savePasswordProfileSession({
+            ...verifiedAccountUser,
+            user_metadata: {
+              ...verifiedAccountUser.user_metadata,
+              tempo_username: clean,
+              full_name: clean,
+            },
+          });
+        }
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "Could not update username in PostgreSQL.");
+        return false;
+      }
+    }
+    await updateSettings({ profileName: clean });
+    return true;
+  };
+
+  const updateProfileAvatar = async (file: File | null) => {
+    try {
+      const nextAvatar = file ? await uploadOrEncodeAvatar(file, verifiedAccountUser?.id) : "";
+      await updateSettings({ profileAvatar: nextAvatar });
+      if (verifiedAccountUser?.email) {
+        if (supabase) {
+          const { data: sessionData } = await supabase.auth.getSession();
+          if (sessionData.session) {
+            const { data } = await supabase.auth.updateUser({
+              data: { avatar_url: nextAvatar },
+            });
+            if (data.user) setAccountUser(data.user);
+          }
+        }
+        const existingCreds = getStoredUserCredentials(verifiedAccountUser);
+        await syncProfileToPostgres({
+          user: verifiedAccountUser,
+          username: existingCreds?.username || settings.profileName,
+          avatarUrl: nextAvatar,
+        });
+        if (existingCreds) {
+          saveLocalUserCredentials(verifiedAccountUser.email, {
+            ...existingCreds,
+            avatarUrl: nextAvatar,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        if (loadPasswordProfileSession()) {
+          savePasswordProfileSession({
+            ...verifiedAccountUser,
+            user_metadata: {
+              ...verifiedAccountUser.user_metadata,
+              avatar_url: nextAvatar,
+            },
+          });
+        }
+      }
+      setNotice(nextAvatar ? "Profile picture updated." : "Profile picture removed.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not update profile picture.");
+    }
   };
   const postpone = async (task: Task) => {
     const tomorrow = new Date();
@@ -782,8 +1013,9 @@ export default function App() {
     try { await window.tempo.reorderTasks(ordered); await refresh(); }
     catch (error) { setNotice(error instanceof Error ? error.message : "Could not reorder tasks."); }
   };
-  const openNewTask = (scheduledAt: string | null = null) => {
+  const openNewTask = (scheduledAt: string | null = null, project = "") => {
     setDraftScheduledAt(scheduledAt);
+    setDraftProject(project);
     setModalTask(null);
   };
   const moveTaskDate = async (task: Task, kind: "scheduled" | "deadline", date: Date) => {
@@ -912,23 +1144,36 @@ export default function App() {
     { id: "dashboard", label: "Dashboard", icon: Target, shortcut: "1" },
     { id: "calendar", label: "Calendar", icon: CalendarDays, shortcut: "2" },
     { id: "tasks", label: "My Tasks", icon: ListTodo, shortcut: "3", badge: activeTasks.length || undefined },
-    { id: "focus", label: "Focus", icon: Clock3, shortcut: "4" },
-    { id: "analysis", label: "Statistics", icon: TrendingUp, shortcut: "5" },
-    { id: "profile", label: "Profile", icon: UserRound, shortcut: "6" },
+    { id: "projects", label: "Projects", icon: FolderKanban, shortcut: "4", badge: projectNames.length || undefined },
+    { id: "focus", label: "Focus", icon: Clock3, shortcut: "5" },
     ...(canSeeAdmin ? [{ id: "admin" as Page, label: "Admin", icon: ShieldCheck, shortcut: "7" }] : []),
   ];
-  const pageTitle = { dashboard: "Dashboard", calendar: "Calendar", tasks: "My Tasks", focus: "Focus", analysis: "Statistics", profile: "Profile", admin: "Admin", privacy: "Privacy Policy", settings: "Settings" }[page];
+  const pageTitle = {
+    dashboard: "Dashboard",
+    calendar: "Calendar",
+    tasks: "My Tasks",
+    projects: selectedProject || "Projects",
+    focus: "Focus",
+    profile: profileTab === "statistics" ? "Statistics" : profileTab === "settings" ? "Settings" : "Profile",
+    admin: "Admin",
+    privacy: "Privacy Policy",
+  }[page];
   const dueDone = dueToday.filter(t => t.status === "completed").length;
   const duePct = dueToday.length ? Math.round((dueDone / dueToday.length) * 100) : 0;
   const activeTimerExists = Boolean(timedTask || focusRunning);
   const activeTimerPaused = timedTask ? !timedTask.startedAt : focusPaused;
   const navigatePage = (nextPage: Page, event?: React.MouseEvent<HTMLButtonElement>) => {
+    if (nextPage === "projects") setSelectedProject(null);
+    if (nextPage === "profile") setProfileTab("account");
     setPage(nextPage);
     event?.currentTarget.blur();
   };
 
   return (
-    <div className={`app-shell${page === "dashboard" ? " idraft-home-shell" : ""}`} style={{ zoom: settings.interfaceScale }}>
+    <div
+      className={`app-shell${page === "dashboard" ? " idraft-home-shell" : ""}`}
+      style={{ zoom: settings.interfaceScale, ["--ui-scale" as string]: String(settings.interfaceScale) }}
+    >
       <div className={`sidebar-slot${settings.sidebarPinned ? " is-pinned" : ""}`}>
         <aside className={`sidebar${settings.sidebarPinned ? " sidebar-pinned" : ""}`}>
           <div className="sidebar-inner">
@@ -970,35 +1215,6 @@ export default function App() {
               ))}
             </nav>
 
-            <div className="sidebar-extra">
-              <div className="side-label">INTEGRATIONS</div>
-              <button className="sidebar-shortcut" onClick={event => navigatePage("profile", event)}>
-                <UserRound size={15} />
-                <span>Google account</span>
-                <em>Optional</em>
-              </button>
-              <button className="sidebar-shortcut" onClick={event => navigatePage("focus", event)}>
-                <Clock3 size={15} />
-                <span>Focus timer</span>
-                <em>Local</em>
-              </button>
-            </div>
-
-            <div className="sidebar-extra">
-              <div className="side-label">PROJECTS</div>
-              {projectNames.length ? projectNames.slice(0, 4).map(project => (
-                <button
-                  key={project}
-                  className="sidebar-shortcut"
-                  onClick={event => { setSearch(project); setFilter("all"); navigatePage("tasks", event); }}
-                >
-                  <span className="project-dot" />
-                  <span>{project}</span>
-                  <em>{tasks.filter(task => task.project === project).length}</em>
-                </button>
-              )) : <div className="sidebar-empty">Projects appear here when added to a task.</div>}
-            </div>
-
             <div className="sidebar-bottom">
               <div className="sidebar-progress">
                 <div className="progress-caption">
@@ -1008,10 +1224,14 @@ export default function App() {
                 <div className="progress-track"><span style={{ width: `${duePct}%` }} /></div>
                 <small>{dueToday.length ? `${dueToday.length - dueDone} remaining today` : "A clear day ahead"}</small>
               </div>
-              <button className={`nav-item${page === "settings" ? " active" : ""}`} onClick={event => navigatePage("settings", event)} title="Settings (Ctrl+8)">
-                <Settings2 size={17} strokeWidth={1.85} />
-                <span>Settings</span>
-                <kbd>Ctrl+8</kbd>
+              <button className={`nav-item${page === "profile" ? " active" : ""}`} onClick={event => navigatePage("profile", event)} title="Profile, Statistics & Settings (Ctrl+6)">
+                {settings.profileAvatar ? (
+                  <img className="nav-avatar-thumb" src={settings.profileAvatar} alt="" />
+                ) : (
+                  <UserRound size={17} strokeWidth={1.85} />
+                )}
+                <span>Profile</span>
+                <kbd>Ctrl+6</kbd>
               </button>
               <div className="offline-indicator">
                 <span className="status-dot" />Local first <span className="offline-label">· Offline ready</span>
@@ -1142,7 +1362,7 @@ export default function App() {
                   <button type="button" onClick={() => { setIslandOpen(false); setPage("calendar"); }}>
                     <CalendarDays size={14} />Planner
                   </button>
-                  <button type="button" onClick={() => { setIslandOpen(false); setPage("settings"); }}>
+                  <button type="button" onClick={() => { setIslandOpen(false); setProfileTab("settings"); setPage("profile"); }}>
                     <Palette size={14} />Themes
                   </button>
                 </div>
@@ -1175,12 +1395,16 @@ export default function App() {
               className="top-icon-button"
               aria-label="Reminder settings"
               title="Reminder settings"
-              onClick={() => setPage("settings")}
+              onClick={() => { setProfileTab("settings"); setPage("profile"); }}
             >
               <Bell size={15} />
             </button>
-            <button className="avatar" aria-label="Open profile" onClick={() => setPage("profile")}>
-              {settings.profileName.trim().charAt(0).toUpperCase() || "T"}
+            <button className="avatar" aria-label="Open profile" onClick={() => { setProfileTab("account"); setPage("profile"); }}>
+              {settings.profileAvatar ? (
+                <img src={settings.profileAvatar} alt={settings.profileName || "Profile"} />
+              ) : (
+                settings.profileName.trim().charAt(0).toUpperCase() || "T"
+              )}
             </button>
           </div>
         </header>
@@ -1215,7 +1439,7 @@ export default function App() {
               onPostpone={postpone}
               onStartTask={task => { void updateStatus(task.id, "in_progress"); }}
               onCalendar={() => setPage("calendar")}
-              onInsights={() => setPage("analysis")}
+              onInsights={() => { setProfileTab("statistics"); setPage("profile"); }}
               onCreate={() => openNewTask()}
               onOpenTasks={() => setPage("tasks")}
               onExport={() => { void dataAction("export"); }}
@@ -1253,6 +1477,21 @@ export default function App() {
               onStartTask={task => { void updateStatus(task.id, "in_progress"); }}
             />
           )}
+          {page === "projects" && (
+            <ProjectsPage
+              projectNames={projectNames}
+              tasks={tasks}
+              selectedProject={selectedProject}
+              onSelectProject={setSelectedProject}
+              onCreateTask={projectName => openNewTask(null, projectName)}
+              onEdit={task => setModalTask(task)}
+              onStatus={updateStatus}
+              onPauseTask={pauseTaskTimer}
+              onDelete={deleteTask}
+              onPostpone={postpone}
+              onStartTask={task => { void updateStatus(task.id, "in_progress"); }}
+            />
+          )}
           {page === "focus" && (
             <FocusPage
               duration={settings.focusDurationMins}
@@ -1271,18 +1510,25 @@ export default function App() {
               onStop={() => { void stopFocus(); }}
             />
           )}
-          {page === "analysis" && <Analysis stats={stats} activity={activity} focusSessions={focusSessions} />}
           {page === "profile" && (
             <ProfilePage
+              tab={profileTab}
+              onTabChange={setProfileTab}
               settings={settings}
               stats={stats}
+              activity={activity}
+              focusSessions={focusSessions}
               onChange={updateSettings}
+              onDataAction={dataAction}
+              onUpdateProfileName={updateProfileIdentity}
+              onUpdateAvatar={updateProfileAvatar}
               user={verifiedAccountUser}
               pendingEmail={accountUser && !isAccountFullyVerified ? accountUser.email ?? null : null}
               authConfigured={isSupabaseConfigured}
               authBusy={authBusy}
               authError={authError}
               onGoogleSignIn={signInWithGoogle}
+              onPasswordSignIn={signInWithIdentifier}
               onSignOut={signOut}
               onOpenPrivacy={() => setPage("privacy")}
             />
@@ -1296,6 +1542,7 @@ export default function App() {
               announcement={announcement}
               unlocked={adminUnlocked}
               onUnlockedChange={setAdminUnlocked}
+              onAllowlistChanged={() => setAllowlistRevision(n => n + 1)}
               onLockout={untilMs => {
                 setAdminLockoutUntil(untilMs);
                 setAdminUnlocked(false);
@@ -1308,7 +1555,6 @@ export default function App() {
               onNotify={setNotice}
             />
           )}
-          {page === "settings" && <SettingsPage settings={settings} onChange={updateSettings} onDataAction={dataAction} />}
         </div>
       </main>
 
@@ -1332,8 +1578,9 @@ export default function App() {
           defaultPriority={settings.defaultPriority}
           defaultDuration={settings.defaultDurationMins}
           defaultScheduledAt={draftScheduledAt}
+          defaultProject={draftProject}
           interfaceScale={settings.interfaceScale}
-          onClose={() => { setModalTask(undefined); setDraftScheduledAt(null); }}
+          onClose={() => { setModalTask(undefined); setDraftScheduledAt(null); setDraftProject(""); }}
           onSave={input => saveTask(input, modalTask ?? undefined)}
           busy={busy}
         />
@@ -1357,6 +1604,7 @@ export default function App() {
         <AuthSecurityModal
           user={accountUser}
           emailVerified={emailOtpVerified}
+          defaultUsername={settings.profileName}
           otpSending={otpSending}
           otpCooldownSecs={otpCooldownSecs}
           otpSent={otpSent}
@@ -2200,7 +2448,151 @@ function AllTasks({ tasks, search, setSearch, filter, setFilter, onCreate, onEdi
   );
 }
 
-function Analysis({ stats, activity, focusSessions }: { stats: TaskStats; activity: TaskActivity[]; focusSessions: FocusSession[] }) {
+function ProjectsPage({
+  projectNames,
+  tasks,
+  selectedProject,
+  onSelectProject,
+  onCreateTask,
+  onEdit,
+  onStatus,
+  onPauseTask,
+  onDelete,
+  onPostpone,
+  onStartTask,
+}: {
+  projectNames: string[];
+  tasks: Task[];
+  selectedProject: string | null;
+  onSelectProject: (name: string | null) => void;
+  onCreateTask: (projectName: string) => void;
+  onEdit: (task: Task) => void;
+  onStatus: (id: string, status: TaskStatus) => void;
+  onPauseTask: (id: string) => void;
+  onDelete: (task: Task) => void;
+  onPostpone: (task: Task) => void;
+  onStartTask: (task: Task) => void;
+}) {
+  const projectTasks = useMemo(
+    () => (selectedProject ? tasks.filter(task => task.project.trim() === selectedProject) : []),
+    [tasks, selectedProject],
+  );
+  const activeProjectTasks = projectTasks.filter(task => task.status !== "completed");
+  const completedProjectTasks = projectTasks.filter(task => task.status === "completed");
+
+  if (selectedProject) {
+    return (
+      <section className="content-page projects-page">
+        <div className="page-heading">
+          <div>
+            <button type="button" className="text-button project-back-btn" onClick={() => onSelectProject(null)}>
+              <ChevronLeft size={15} />All projects
+            </button>
+            <h1>{selectedProject}</h1>
+            <p>{projectTasks.length ? `${activeProjectTasks.length} active · ${completedProjectTasks.length} completed` : "No tasks in this project yet."}</p>
+          </div>
+          <button type="button" className="primary-button" onClick={() => onCreateTask(selectedProject)}>
+            <Plus size={15} />Add task
+          </button>
+        </div>
+
+        <div className="task-lists">
+          {projectTasks.length ? (
+            <>
+              <section className="task-list-section">
+                <div className="task-list-section-heading"><h2>Active</h2><span className="count-pill">{activeProjectTasks.length}</span></div>
+                {activeProjectTasks.length ? (
+                  <div className="task-grid">
+                    {activeProjectTasks.map((task, index) => (
+                      <TaskCard
+                        key={task.id}
+                        task={task}
+                        index={index}
+                        onStatus={onStatus}
+                        onPauseTask={onPauseTask}
+                        onEdit={onEdit}
+                        onDelete={onDelete}
+                        onPostpone={onPostpone}
+                        onStartTask={onStartTask}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <div className="completed-section-empty">All tasks in {selectedProject} are completed.</div>
+                )}
+              </section>
+
+              {completedProjectTasks.length > 0 && (
+                <section className="task-list-section">
+                  <div className="task-list-section-heading"><h2>Completed</h2><span className="count-pill">{completedProjectTasks.length}</span></div>
+                  <div className="completed-task-list">
+                    {completedProjectTasks.map(task => (
+                      <CompletedTaskRow key={task.id} task={task} onStatus={onStatus} onEdit={onEdit} onDelete={onDelete} />
+                    ))}
+                  </div>
+                </section>
+              )}
+            </>
+          ) : (
+            <div className="empty-state compact">
+              <div className="empty-mark"><FolderKanban size={20} /></div>
+              <h3>No tasks in {selectedProject}.</h3>
+              <p>Add a task assigned to this project to track it here.</p>
+              <button type="button" className="outline-button" onClick={() => onCreateTask(selectedProject)}>
+                <Plus size={15} />Add task
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="content-page projects-page">
+      <div className="page-heading">
+        <div>
+          <div className="eyebrow">WORKSPACE PROJECTS</div>
+          <h1>Projects</h1>
+          <p>Select a project to view and manage its tasks.</p>
+        </div>
+        <button type="button" className="primary-button" onClick={() => onCreateTask("")}>
+          <Plus size={15} />New task
+        </button>
+      </div>
+
+      {projectNames.length ? (
+        <div className="projects-name-grid">
+          {projectNames.map(projectName => (
+            <button
+              key={projectName}
+              type="button"
+              className="project-name-card"
+              onClick={() => onSelectProject(projectName)}
+            >
+              <span className="project-dot" />
+              <strong>{projectName}</strong>
+              <ChevronRight size={15} />
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="empty-state compact">
+          <div className="empty-mark"><FolderKanban size={20} /></div>
+          <h3>No projects yet.</h3>
+          <p>Add a project name to any task and it will appear here.</p>
+          <button type="button" className="outline-button" onClick={() => onCreateTask("")}>
+            <Plus size={15} />Create task with project
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Analysis({ stats, activity, focusSessions, embedded = false }: {
+  stats: TaskStats; activity: TaskActivity[]; focusSessions: FocusSession[]; embedded?: boolean;
+}) {
   const [period, setPeriod] = useState<AnalysisPeriod>(30);
   const start = new Date();
   start.setHours(0, 0, 0, 0);
@@ -2244,11 +2636,11 @@ function Analysis({ stats, activity, focusSessions }: { stats: TaskStats; activi
   const peakHour = hourlyCounts.reduce((best, item) => item.count > best.count ? item : best, hourlyCounts[0]);
 
   return (
-    <section className="content-page stats-page">
+    <section className={embedded ? "stats-page embedded-section" : "content-page stats-page"}>
       <div className="page-heading">
         <div>
           <div className="eyebrow">A MOMENT TO REFLECT</div>
-          <h1>Insights</h1>
+          {embedded ? <h2>Statistics &amp; Insights</h2> : <h1>Insights</h1>}
           <p>Patterns derived solely from the task completions and focus sessions you&apos;ve recorded locally.</p>
         </div>
         <div className="period-picker" aria-label="Analysis period">
@@ -2548,9 +2940,10 @@ function FocusPage({ duration, tasks, taskId, running, paused, seconds, targetSe
   );
 }
 
-function SettingsPage({ settings, onChange, onDataAction }: {
+function SettingsPage({ settings, onChange, onDataAction, embedded = false }: {
   settings: AppSettings; onChange: (patch: Partial<AppSettings>) => void;
   onDataAction: (action: "export" | "import" | "backup" | "restore" | "clear") => void;
+  embedded?: boolean;
 }) {
   const palettes = settings.appearanceMode === "light"
     ? [
@@ -2569,11 +2962,11 @@ function SettingsPage({ settings, onChange, onDataAction }: {
     ];
 
   return (
-    <section className="content-page settings-page">
+    <section className={embedded ? "settings-page embedded-section" : "content-page settings-page"}>
       <div className="page-heading">
         <div>
           <div className="eyebrow">PREFERENCES</div>
-          <h1>Settings</h1>
+          {embedded ? <h2>Studio Settings</h2> : <h1>Settings</h1>}
           <p>Tailor TEMPO&apos;s atmosphere, rhythm, and reminders on this device.</p>
         </div>
       </div>
@@ -2779,121 +3172,343 @@ function SettingsPage({ settings, onChange, onDataAction }: {
   );
 }
 
-function ProfilePage({ settings, stats, onChange, user, pendingEmail, authConfigured, authBusy, authError, onGoogleSignIn, onSignOut, onOpenPrivacy }: {
-  settings: AppSettings; stats: TaskStats; onChange: (patch: Partial<AppSettings>) => void;
-  user: User | null; pendingEmail: string | null; authConfigured: boolean; authBusy: boolean; authError: string;
-  onGoogleSignIn: () => void; onSignOut: () => void; onOpenPrivacy: () => void;
+function ProfilePage({
+  tab,
+  onTabChange,
+  settings,
+  stats,
+  activity,
+  focusSessions,
+  onChange,
+  onDataAction,
+  onUpdateProfileName,
+  onUpdateAvatar,
+  user,
+  pendingEmail,
+  authConfigured,
+  authBusy,
+  authError,
+  onGoogleSignIn,
+  onPasswordSignIn,
+  onSignOut,
+  onOpenPrivacy,
+}: {
+  tab: ProfileTab;
+  onTabChange: (tab: ProfileTab) => void;
+  settings: AppSettings;
+  stats: TaskStats;
+  activity: TaskActivity[];
+  focusSessions: FocusSession[];
+  onChange: (patch: Partial<AppSettings>) => void;
+  onDataAction: (action: "export" | "import" | "backup" | "restore" | "clear") => void;
+  onUpdateProfileName: (name: string) => Promise<boolean>;
+  onUpdateAvatar: (file: File | null) => Promise<void>;
+  user: User | null;
+  pendingEmail: string | null;
+  authConfigured: boolean;
+  authBusy: boolean;
+  authError: string;
+  onGoogleSignIn: () => void;
+  onPasswordSignIn: (identifier: string, password: string) => Promise<void>;
+  onSignOut: () => void;
+  onOpenPrivacy: () => void;
 }) {
   const [name, setName] = useState(settings.profileName);
+  const [nameBusy, setNameBusy] = useState(false);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [loginIdentifier, setLoginIdentifier] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [showLoginPw, setShowLoginPw] = useState(false);
+  const [loginError, setLoginError] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
   useEffect(() => setName(settings.profileName), [settings.profileName]);
   const storedCreds = getStoredUserCredentials(user);
+  const activeAvatar =
+    settings.profileAvatar ||
+    (typeof user?.user_metadata?.avatar_url === "string" ? user.user_metadata.avatar_url : "");
+
+  const handleAvatarChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setAvatarBusy(true);
+    try {
+      await onUpdateAvatar(file);
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const handleSaveUsername = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setNameBusy(true);
+    try {
+      await onUpdateProfileName(name);
+    } finally {
+      setNameBusy(false);
+    }
+  };
+
+  const handlePasswordLogin = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setLoginError("");
+    setLoginBusy(true);
+    try {
+      await onPasswordSignIn(loginIdentifier, loginPassword);
+      setLoginIdentifier("");
+      setLoginPassword("");
+    } catch (error) {
+      setLoginError(error instanceof Error ? error.message : "Could not sign in.");
+      setLoginPassword("");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
 
   return (
     <section className="content-page profile-page">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">IDENTITY &amp; WORKSPACE</div>
+          <div className="eyebrow">IDENTITY, INSIGHTS &amp; STUDIO</div>
           <h1>Profile</h1>
-          <p>Personalize your local studio and manage your optional Google identity.</p>
+          <p>Manage your username, avatar, sign-in account, statistics, and preferences.</p>
         </div>
-      </div>
-
-      <div className="profile-cards-grid">
-        <section className="profile-card">
-          <div className="profile-identity">
-            <div className="profile-avatar">{settings.profileName.trim().charAt(0).toUpperCase() || "T"}</div>
-            <div>
-              <span className="eyebrow">LOCAL PROFILE</span>
-              <h2>{settings.profileName.trim() || "Your TEMPO profile"}</h2>
-              <p>Personal workspace · This device only</p>
-            </div>
-            <span className="local-badge"><span className="status-dot" />Local</span>
-          </div>
-          <form className="profile-form" onSubmit={event => { event.preventDefault(); onChange({ profileName: name.trim() }); }}>
-            <label className="form-field">
-              <span>Display name</span>
-              <input maxLength={40} value={name} onChange={event => setName(event.target.value)} placeholder="Add your name" />
-            </label>
-            <button className="primary-button" disabled={name.trim() === settings.profileName}>
-              {name.trim() === settings.profileName ? "Saved" : "Save profile"}
-            </button>
-          </form>
-        </section>
-
-        <section className="profile-card profile-account-card">
-          <div className="profile-identity">
-            <div className="profile-avatar">{(user?.email || pendingEmail || "G").charAt(0).toUpperCase()}</div>
-            <div>
-              <span className="eyebrow">{user ? "VERIFIED ACCOUNT" : pendingEmail ? "VERIFICATION PENDING" : "OPTIONAL ACCOUNT"}</span>
-              <h2>{storedCreds?.username ? `@${storedCreds.username}` : user?.user_metadata?.full_name || user?.email || pendingEmail || "Connect Google"}</h2>
-              <p>
-                {user
-                  ? "Email OTP + Username/Password verified. Tasks stay local."
-                  : pendingEmail
-                    ? "Complete 6-digit email code & credentials to finish signing in."
-                    : "Requires Google + 6-digit email code + username & password."}
-              </p>
-            </div>
-            <span className={`local-badge${user ? " connected-badge" : ""}`}>
-              <span className="status-dot" />{user ? "Verified" : pendingEmail ? "Pending" : "Not connected"}
-            </span>
-          </div>
-          {authError && <div className="profile-auth-error" role="alert">{authError}</div>}
-          <div className="profile-auth-controls">
-            {!authConfigured ? (
-              <p className="profile-auth-help">
-                {isDesktopRuntime
-                  ? <>Add <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> to <code>.env.local</code>, then rebuild/restart.</>
-                  : <>Add <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> in Vercel Environment Variables, add <code>{authRedirectUri}</code> to Supabase Redirect URLs, and redeploy.</>}
-              </p>
-            ) : user ? (
-              <>
-                <div className="profile-readonly">
-                  <span>Email address</span>
-                  <strong>{user.email || "Unavailable"}</strong>
-                  <small>
-                    {storedCreds?.username ? `@${storedCreds.username} · ` : ""}Account created {new Date(user.created_at).toLocaleDateString()}
-                  </small>
-                </div>
-                <button className="profile-auth-button" disabled={authBusy} onClick={onSignOut}>
-                  {authBusy ? "Please wait..." : "Sign out"}
-                </button>
-              </>
-            ) : (
-              <button className="primary-button profile-google-button" disabled={authBusy} onClick={onGoogleSignIn}>
-                {authBusy ? "Opening Google..." : "Continue with Google"}
-              </button>
-            )}
-          </div>
-        </section>
-      </div>
-
-      <div className="profile-summary">
-        <div className="analysis-section-heading"><div><div className="eyebrow">YOUR ACTIVITY</div><h2>Workspace summary</h2></div></div>
-        <div className="stats-grid">
-          <StatCard label="TASKS CREATED" value={stats.total} detail="Stored in this workspace" icon={ListTodo} />
-          <StatCard label="TASKS COMPLETED" value={stats.completed} detail="Recorded in task history" icon={CheckCheck} />
-          <StatCard label="ACTIVE TASKS" value={stats.active} detail="Ready or in progress" icon={Target} />
-        </div>
-      </div>
-
-      <div className="profile-privacy">
-        <Shield size={18} />
-        <div>
-          <strong>Private by design</strong>
-          <p>Your Google account email is handled by Supabase for sign-in only. All tasks remain in the local SQLite database on this device.</p>
-          <a
-            href={isDesktopRuntime ? "#privacy" : "/privacy"}
-            className="profile-privacy-link"
-            onClick={event => {
-              event.preventDefault();
-              onOpenPrivacy();
-            }}
+        <div className="profile-tabs" role="tablist" aria-label="Profile sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "account"}
+            className={tab === "account" ? "selected" : ""}
+            onClick={() => onTabChange("account")}
           >
-            Privacy Policy
-          </a>
+            <UserRound size={14} />Account
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "statistics"}
+            className={tab === "statistics" ? "selected" : ""}
+            onClick={() => onTabChange("statistics")}
+          >
+            <TrendingUp size={14} />Statistics
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "settings"}
+            className={tab === "settings" ? "selected" : ""}
+            onClick={() => onTabChange("settings")}
+          >
+            <Settings2 size={14} />Settings
+          </button>
         </div>
       </div>
+
+      {tab === "statistics" ? (
+        <Analysis stats={stats} activity={activity} focusSessions={focusSessions} embedded />
+      ) : tab === "settings" ? (
+        <SettingsPage settings={settings} onChange={onChange} onDataAction={onDataAction} embedded />
+      ) : (
+        <>
+          <div className="profile-cards-grid">
+            <section className="profile-card">
+              <div className="profile-identity">
+                <button
+                  type="button"
+                  className="profile-avatar profile-avatar-picker"
+                  onClick={() => avatarInputRef.current?.click()}
+                  disabled={avatarBusy}
+                  title="Choose profile picture"
+                >
+                  {activeAvatar ? (
+                    <img src={activeAvatar} alt={settings.profileName || "Profile picture"} />
+                  ) : (
+                    settings.profileName.trim().charAt(0).toUpperCase() || "T"
+                  )}
+                  <span className="profile-avatar-overlay"><Camera size={14} /></span>
+                </button>
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={event => void handleAvatarChange(event)}
+                />
+                <div>
+                  <span className="eyebrow">{user ? "LINKED USERNAME" : "STARTING USERNAME"}</span>
+                  <h2>{settings.profileName.trim() || "Pick a username"}</h2>
+                  <p>
+                    {user
+                      ? "Linked to your account & checked unique in PostgreSQL."
+                      : "Links automatically when you connect your account."}
+                  </p>
+                </div>
+                <span className={`local-badge${activeAvatar ? " connected-badge" : ""}`}>
+                  <span className="status-dot" />{user ? "Synced" : "Local"}
+                </span>
+              </div>
+
+              <div className="profile-avatar-actions">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={avatarBusy}
+                  onClick={() => avatarInputRef.current?.click()}
+                >
+                  <Camera size={14} />{avatarBusy ? "Uploading..." : activeAvatar ? "Change photo" : "Choose photo"}
+                </button>
+                {activeAvatar && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={avatarBusy}
+                    onClick={() => void onUpdateAvatar(null)}
+                  >
+                    Remove photo
+                  </button>
+                )}
+              </div>
+
+              <form className="profile-form" onSubmit={event => void handleSaveUsername(event)}>
+                <label className="form-field">
+                  <span>Username</span>
+                  <input maxLength={32} value={name} onChange={event => setName(event.target.value)} placeholder="e.g. ezra.tempo" />
+                </label>
+                <button className="primary-button" disabled={nameBusy || name.trim() === settings.profileName}>
+                  {nameBusy ? "Checking..." : name.trim() === settings.profileName ? "Saved" : "Save username"}
+                </button>
+              </form>
+            </section>
+
+            <section className="profile-card profile-account-card">
+              <div className="profile-identity">
+                <div className="profile-avatar">
+                  {activeAvatar && user ? (
+                    <img src={activeAvatar} alt={user.email || "Account avatar"} />
+                  ) : (
+                    (user?.email || pendingEmail || "G").charAt(0).toUpperCase()
+                  )}
+                </div>
+                <div>
+                  <span className="eyebrow">{user ? "VERIFIED ACCOUNT" : pendingEmail ? "VERIFICATION PENDING" : "SIGN IN"}</span>
+                  <h2>{storedCreds?.username ? `@${storedCreds.username}` : user?.user_metadata?.full_name || user?.email || pendingEmail || "Connect Account"}</h2>
+                  <p>
+                    {user
+                      ? "Sign in anytime with Google, Email, or Username."
+                      : pendingEmail
+                        ? "Complete 6-digit email code & credentials to finish signing in."
+                        : "Use Google (with 6-digit email OTP) or your Username / Email."}
+                  </p>
+                </div>
+                <span className={`local-badge${user ? " connected-badge" : ""}`}>
+                  <span className="status-dot" />{user ? "Verified" : pendingEmail ? "Pending" : "Signed out"}
+                </span>
+              </div>
+
+              {(loginError || authError) && (
+                <div className="profile-auth-error" role="alert">{loginError || authError}</div>
+              )}
+
+              {user ? (
+                <div className="profile-auth-controls">
+                  <div className="profile-readonly">
+                    <span>Signed in as</span>
+                    <strong>{user.email || "Unavailable"}</strong>
+                    <small>
+                      {storedCreds?.username ? `@${storedCreds.username} · ` : ""}Created {new Date(user.created_at).toLocaleDateString()}
+                    </small>
+                  </div>
+                  <button className="profile-auth-button" disabled={authBusy} onClick={onSignOut}>
+                    {authBusy ? "Please wait..." : "Sign out"}
+                  </button>
+                </div>
+              ) : (
+                <div className="profile-signin-stack">
+                  <form className="profile-password-login" onSubmit={event => void handlePasswordLogin(event)}>
+                    <div className="profile-login-inputs">
+                      <label className="form-field">
+                        <span>Email or username</span>
+                        <input
+                          type="text"
+                          value={loginIdentifier}
+                          onChange={event => setLoginIdentifier(event.target.value)}
+                          placeholder="email@gmail.com or username"
+                          required
+                        />
+                      </label>
+                      <label className="form-field">
+                        <span>Password</span>
+                        <div className="password-input-wrap">
+                          <input
+                            type={showLoginPw ? "text" : "password"}
+                            value={loginPassword}
+                            onChange={event => setLoginPassword(event.target.value)}
+                            placeholder="Your password"
+                            required
+                          />
+                          <button
+                            type="button"
+                            className="password-toggle-btn"
+                            aria-label={showLoginPw ? "Hide password" : "Show password"}
+                            onClick={() => setShowLoginPw(v => !v)}
+                          >
+                            {showLoginPw ? <EyeOff size={14} /> : <Eye size={14} />}
+                          </button>
+                        </div>
+                      </label>
+                    </div>
+                    <button type="submit" className="secondary-button profile-pw-submit" disabled={loginBusy || authBusy}>
+                      {loginBusy ? "Signing in..." : "Sign in with Email / Username"}
+                    </button>
+                  </form>
+
+                  <div className="profile-auth-divider"><span>OR</span></div>
+
+                  {!authConfigured ? (
+                    <p className="profile-auth-help">
+                      {isDesktopRuntime
+                        ? <>Add <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> to <code>.env.local</code>, then restart.</>
+                        : <>Add <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> in Vercel Environment Variables and add <code>{authRedirectUri}</code> to Supabase Redirect URLs.</>}
+                    </p>
+                  ) : (
+                    <button className="primary-button profile-google-button" disabled={authBusy || loginBusy} onClick={onGoogleSignIn}>
+                      {authBusy ? "Opening Google..." : "Continue with Google"}
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+
+          <div className="profile-summary">
+            <div className="analysis-section-heading"><div><div className="eyebrow">YOUR ACTIVITY</div><h2>Workspace summary</h2></div></div>
+            <div className="stats-grid">
+              <StatCard label="TASKS CREATED" value={stats.total} detail="Stored in this workspace" icon={ListTodo} />
+              <StatCard label="TASKS COMPLETED" value={stats.completed} detail="Recorded in task history" icon={CheckCheck} />
+              <StatCard label="ACTIVE TASKS" value={stats.active} detail="Ready or in progress" icon={Target} />
+            </div>
+          </div>
+
+          <div className="profile-privacy">
+            <Shield size={18} />
+            <div>
+              <strong>Private by design</strong>
+              <p>Usernames and account details are stored in PostgreSQL; your local tasks remain on this device.</p>
+              <a
+                href={isDesktopRuntime ? "#privacy" : "/privacy"}
+                className="profile-privacy-link"
+                onClick={event => {
+                  event.preventDefault();
+                  onOpenPrivacy();
+                }}
+              >
+                Privacy Policy
+              </a>
+            </div>
+          </div>
+        </>
+      )}
     </section>
   );
 }
@@ -2983,8 +3598,8 @@ function ConfirmModal({
   );
 }
 
-function TaskModal({ task, allTasks, defaultPriority, defaultDuration, defaultScheduledAt, interfaceScale, onClose, onSave, busy }: {
-  task?: Task; allTasks: Task[]; defaultPriority: Priority; defaultDuration: number; defaultScheduledAt: string | null; interfaceScale: number; onClose: () => void;
+function TaskModal({ task, allTasks, defaultPriority, defaultDuration, defaultScheduledAt, defaultProject = "", interfaceScale, onClose, onSave, busy }: {
+  task?: Task; allTasks: Task[]; defaultPriority: Priority; defaultDuration: number; defaultScheduledAt: string | null; defaultProject?: string; interfaceScale: number; onClose: () => void;
   onSave: (input: TaskInput) => void; busy: boolean;
 }) {
   const [title, setTitle] = useState(task?.title ?? "");
@@ -2995,7 +3610,7 @@ function TaskModal({ task, allTasks, defaultPriority, defaultDuration, defaultSc
   const [duration, setDuration] = useState(task?.durationMins ?? defaultDuration);
   const [category, setCategory] = useState(task?.category ?? "");
   const [reminder, setReminder] = useState(toLocalInput(task?.reminderAt));
-  const [project, setProject] = useState(task?.project ?? "");
+  const [project, setProject] = useState(task?.project ?? defaultProject);
   const [tags, setTags] = useState(task?.tags.join(", ") ?? "");
   const [recurrence, setRecurrence] = useState<Recurrence>(task?.recurrence ?? "none");
   const [recurrenceDays, setRecurrenceDays] = useState(task?.recurrenceIntervalDays ?? 7);

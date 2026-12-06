@@ -22,6 +22,7 @@ const STORAGE_KEYS = {
 
 const defaultSettings: AppSettings = {
   profileName: "",
+  profileAvatar: "",
   sidebarPinned: false,
   appearanceMode: "dark",
   appearancePalette: "midnight",
